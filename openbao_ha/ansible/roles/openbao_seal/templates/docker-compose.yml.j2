@@ -1,0 +1,35 @@
+# Seal node — single-node OpenBao that holds the transit key which wraps the
+# cluster's root key (auto-unseal). It is NOT part of the 5-node Raft cluster.
+# Co-located on host bao-01: host ports are offset ({{ openbao.seal_api }}/{{ openbao.seal_raft }}) because
+# node bao-01 already owns {{ openbao.node_api }}/{{ openbao.node_raft }} on that host. If it ever gets its
+# own host, republish as 8200/8201 and update the seal "transit" stanza (address)
+# in all five node configs.
+name: bao-seal
+services:
+  openbao:
+    image: {{ openbao.image }}
+    container_name: openbao-seal
+    command: ["server"]
+    hostname: "{{ openbao_seal_fqdn.split('.')[0] }}-seal"
+    restart: unless-stopped
+    ports:
+      - "{{ openbao.seal_api }}:{{ openbao.node_api }}"   # API (offset: host port 8200 belongs to node bao-01)
+      - "{{ openbao.seal_raft }}:{{ openbao.node_raft }}"
+    volumes:
+      - ./data:/openbao/file
+      - ./config:/openbao/config:ro
+    environment:
+      BAO_ADDR: "https://127.0.0.1:{{ openbao.node_api }}"
+      BAO_CACERT: "/openbao/config/ca.crt"
+      SKIP_CHOWN: "1"
+    healthcheck:
+      interval: "30s"
+      timeout: "10s"
+      retries: 5
+      start_period: "60s"
+      # Whitespace-tolerant grep: OpenBao pretty-prints JSON ("sealed": false,
+      # with a space after the colon), so a compact '"sealed":false' pattern
+      # never matches. And the flag goes AFTER the subcommand: OpenBao's CLI
+      # rejects the vault-style "bao -format=json status" ("Invalid flags
+      # before the subcommand").
+      test: ["CMD-SHELL", "bao status -format=json 2>/dev/null | grep -Eq '\"sealed\"[[:space:]]*:[[:space:]]*false'"]

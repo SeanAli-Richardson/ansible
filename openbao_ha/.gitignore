@@ -1,0 +1,8 @@
+# Generated at deploy time by the ansible project — never commit:
+#  - certs/ + secrets/ under ansible/ (PKI play output + fetched seal token)
+#  - the per-node reference copies' seal.env placeholders are fine to commit
+#    only when they contain an empty BAO_TOKEN= line (no live token)
+ansible/certs/
+ansible/secrets/
+__pycache__/
+*.pyc

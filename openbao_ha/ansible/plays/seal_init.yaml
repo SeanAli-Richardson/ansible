@@ -1,0 +1,133 @@
+---
+# Play 3 — one-time seal-node initialization (transit autounseal).
+#
+# Creates the 5 Shamir shares + threshold-3 on the seal, enables a transit key
+# "autounseal", and mints a scoped orphan/periodic operator token. The cluster
+# nodes use that token to auto-unseal.
+#
+# Secret hygiene: the init JSON and the token are written to 0600 files on the
+# seal host and are never printed to the Ansible log (no_log). Shares/root
+# tokens are read back on the node itself (python3 over the local file) so they
+# do not pass through Ansible variables.
+#
+# This play REFUSES to re-initialize an already-initialized seal. To start
+# over, wipe the seal data dir and re-run (DESTRUCTIVE).
+- name: One-time seal-node initialization
+  hosts: openbao_seal
+  become: true
+  tags: [seal-init, once]
+  vars:
+    seal_dir: "{{ openbao.base_dir }}/bao-seal"
+    seal_init_json: "{{ seal_dir }}/seal-init.json"
+  tasks:
+    - name: Ensure the seal was provisioned
+      ansible.builtin.stat:
+        path: "{{ seal_dir }}/config/openbao.hcl"
+      register: sealcfg
+
+    - name: Abort if the seal was not provisioned
+      ansible.builtin.fail:
+        msg: "Seal config missing — run plays/provision.yaml first."
+      when: not sealcfg.stat.exists
+
+    - name: Start the seal container
+      ansible.builtin.command: docker compose -f {{ seal_dir }}/docker-compose.yml up -d
+      changed_when: true
+
+    - name: Wait for the seal API (host port {{ openbao.seal_api }})
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ openbao.seal_api }}"
+        state: started
+        delay: 5
+        timeout: 120
+
+    - name: Read the seal status
+      ansible.builtin.command: docker exec openbao-seal bao status -format=json
+      register: seal_status
+      failed_when: false
+      changed_when: false
+      no_log: true
+
+    - name: Determine whether the seal is already initialized
+      ansible.builtin.set_fact:
+        seal_initialized: "{{ seal_status.rc == 0 and seal_status.stdout | regex_search('\"initialized\"[[:space:]]*:[[:space:]]*true') }}"
+
+    - name: Refuse to re-initialize unless explicitly forced
+      ansible.builtin.fail:
+        msg: >-
+          The seal is already initialized. Re-running seal_init would create a
+          second, conflicting key set. To start over, wipe the seal data dir
+          and re-run (DESTRUCTIVE — see README recovery + RISK_ASSESSMENT).
+      when: seal_initialized and not (openbao.force_reinit | default(false))
+
+    - name: Initialize the seal -> shares JSON on disk (0600)
+      ansible.builtin.shell: |
+        docker exec openbao-seal bao operator init \
+          -key-shares={{ openbao.seal_shares }} -key-threshold={{ openbao.seal_threshold }} \
+          -format=json > {{ seal_init_json }}
+        chmod 600 {{ seal_init_json }}
+      when: not seal_initialized
+      no_log: true
+      changed_when: true
+
+    - name: Unseal the seal with {{ openbao.seal_threshold }} shares (shares stay on disk)
+      ansible.builtin.shell: |
+        python3 -c "import json; [print(k) for k in json.load(open('{{ seal_init_json }}'))['unseal_keys_b64'][:{{ openbao.seal_threshold }}]]" \
+        | while read -r key; do docker exec openbao-seal bao operator unseal "$key"; done
+      when: not seal_initialized
+      changed_when: true
+
+    - name: Create the transit autounseal key
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ROOT=$(python3 -c "import json; print(json.load(open('{{ seal_init_json }}'))['root_token'])")
+        docker exec -e BAO_TOKEN="$ROOT" openbao-seal bao secrets enable transit
+        docker exec -e BAO_TOKEN="$ROOT" openbao-seal bao write -f transit/keys/autounseal type=aes256-gcm96
+      when: not seal_initialized
+      no_log: true
+      changed_when: true
+
+    - name: Create the autounseal policy + scoped token; write seal.env (0600)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ROOT=$(python3 -c "import json; print(json.load(open('{{ seal_init_json }}'))['root_token'])")
+        printf '%s\n' 'path "transit/encrypt/autounseal" { capabilities = ["update"] }' 'path "transit/decrypt/autounseal" { capabilities = ["update"] }' > /tmp/autounseal-policy.hcl
+        chmod 644 /tmp/autounseal-policy.hcl
+        docker cp /tmp/autounseal-policy.hcl openbao-seal:/tmp/autounseal-policy.hcl
+        docker exec -e BAO_TOKEN="$ROOT" openbao-seal bao policy write autounseal /tmp/autounseal-policy.hcl
+        TK=$(docker exec -e BAO_TOKEN="$ROOT" openbao-seal bao token create -policy=autounseal -period=720h -orphan -format=json \
+             | python3 -c "import json,sys; print(json.load(sys.stdin)['auth']['client_token'])")
+        mkdir -p {{ seal_dir }}/secrets
+        printf 'BAO_TOKEN=%s\n' "$TK" > {{ seal_dir }}/secrets/seal.env
+        chmod 600 {{ seal_dir }}/secrets/seal.env
+      when: not seal_initialized
+      no_log: true
+      changed_when: true
+
+    - name: Ensure the controller secrets directory exists
+      ansible.builtin.file:
+        path: "{{ openbao.secrets_dir }}"
+        state: directory
+        mode: "0700"
+      delegate_to: localhost
+      become: false
+      when: not seal_initialized
+
+    - name: Fetch seal.env to the controller (for cluster_seed distribution)
+      ansible.builtin.fetch:
+        src: "{{ seal_dir }}/secrets/seal.env"
+        # Trailing slash is REQUIRED: without it, when the directory is absent
+        # fetch reports success but writes nothing, and when it exists the
+        # module fails ("use a trailing slash") — verified on ansible-core 2.20.
+        dest: "{{ openbao.secrets_dir }}/"
+        flat: true
+      when: not seal_initialized
+
+    - name: Tighten the controller copy permissions
+      ansible.builtin.file:
+        path: "{{ openbao.secrets_dir }}/seal.env"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      when: not seal_initialized

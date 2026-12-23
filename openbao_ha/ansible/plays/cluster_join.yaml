@@ -1,0 +1,60 @@
+---
+# Play 5 — start + join the four follower nodes.
+#
+# Each follower auto-unseals via transit and joins through retry_join. Because
+# all five retry_join targets are listed in every follower's config, they join
+# whichever leader is up. Run after plays/cluster_seed.yaml (or via deploy.yaml).
+- name: Start + join the remaining four nodes
+  hosts: openbao_nonseed
+  become: true
+  tags: [join, cluster-init]
+  tasks:
+    - name: Confirm the seal token is available on the controller
+      ansible.builtin.stat:
+        path: "{{ openbao.secrets_dir }}/seal.env"
+      delegate_to: localhost
+      become: false
+      register: seal_env_stat
+
+    - name: Abort if the seal token is missing (run plays/seal_init.yaml first)
+      ansible.builtin.fail:
+        msg: "seal.env not found on the controller. Run plays/seal_init.yaml first."
+      when: not seal_env_stat.stat.exists
+
+    - name: Distribute the seal token (seal.env) before start
+      ansible.builtin.copy:
+        src: "{{ openbao.secrets_dir }}/seal.env"
+        dest: "{{ openbao.base_dir }}/{{ openbao_node_id }}/secrets/seal.env"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Ensure the data dir exists with container ownership
+      # Self-heal after an out-of-band data-dir wipe: if the dir is absent,
+      # docker's up recreates the bind-mount source as root:root and the
+      # container (uid 100, SKIP_CHOWN=1) cannot open vault.db.
+      ansible.builtin.file:
+        path: "{{ openbao.base_dir }}/{{ openbao_node_id }}/data"
+        state: directory
+        owner: "100"
+        group: "1000"
+        mode: "0750"
+
+    - name: Start this node (auto-unseal + retry_join)
+      ansible.builtin.command: docker compose -f {{ openbao.base_dir }}/{{ openbao_node_id }}/docker-compose.yml up -d
+      changed_when: true
+
+    - name: Wait for this node's API (host port {{ openbao.node_api }})
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ openbao.node_api }}"
+        state: started
+        delay: 5
+        timeout: 120
+
+    - name: Wait until this node reports unsealed (transit auto-unseal)
+      ansible.builtin.shell: docker exec openbao bao status -format=json | grep -Eq '"sealed"[[:space:]]*:[[:space:]]*false'
+      register: node_unseal
+      until: node_unseal.rc == 0
+      retries: 60
+      delay: 10

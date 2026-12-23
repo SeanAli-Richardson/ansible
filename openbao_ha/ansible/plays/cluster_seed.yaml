@@ -1,0 +1,123 @@
+---
+# Play 4 — bootstrap the Raft seed node (bao-01).
+#
+# Starts the seed, initializes the cluster (recovery shares only, no unseal
+# keys under transit auto-unseal), then restarts it so it auto-unseals through
+# the seal node. The recovery-keys JSON is written to a 0600 file on the seed
+# host; the root token is read back on-node for the later verify play.
+#
+# Refuses to re-initialize an already-initialized cluster.
+- name: Bootstrap the Raft seed node
+  hosts: openbao_seed
+  become: true
+  tags: [seed, cluster-init, once]
+  vars:
+    seed_dir: "{{ openbao.base_dir }}/bao-01"
+  tasks:
+    - name: Confirm the seal token is available on the controller
+      ansible.builtin.stat:
+        path: "{{ openbao.secrets_dir }}/seal.env"
+      delegate_to: localhost
+      become: false
+      register: seal_env_stat
+
+    - name: Abort if the seal token is missing (run plays/seal_init.yaml first)
+      ansible.builtin.fail:
+        msg: >-
+          seal.env not found on the controller ({{ openbao.secrets_dir }}/seal.env).
+          Run plays/seal_init.yaml first.
+      when: not seal_env_stat.stat.exists
+
+    - name: Distribute the seal token (seal.env) before start
+      ansible.builtin.copy:
+        src: "{{ openbao.secrets_dir }}/seal.env"
+        dest: "{{ seed_dir }}/secrets/seal.env"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Ensure the data dir exists with container ownership
+      # Self-heal after an out-of-band data-dir wipe ("wipe its data dir and
+      # re-run" recovery): if the dir is absent, docker's up recreates the
+      # bind-mount source as root:root and the container (uid 100,
+      # SKIP_CHOWN=1) cannot open vault.db.
+      ansible.builtin.file:
+        path: "{{ seed_dir }}/data"
+        state: directory
+        owner: "100"
+        group: "1000"
+        mode: "0750"
+
+    - name: Start the seed container
+      ansible.builtin.command: docker compose -f {{ seed_dir }}/docker-compose.yml up -d
+      changed_when: true
+
+    - name: Wait for the seed API (host port {{ openbao.node_api }})
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ openbao.node_api }}"
+        state: started
+        delay: 5
+        timeout: 120
+
+    - name: Read the seed status
+      ansible.builtin.command: docker exec openbao bao status -format=json
+      register: seed_status
+      failed_when: false
+      changed_when: false
+      no_log: true
+
+    - name: Determine whether the cluster is already initialized
+      ansible.builtin.set_fact:
+        seed_initialized: "{{ seed_status.rc == 0 and seed_status.stdout | regex_search('\"initialized\"[[:space:]]*:[[:space:]]*true') }}"
+
+    - name: Refuse to re-initialize unless explicitly forced
+      ansible.builtin.fail:
+        msg: "Seed is already initialized. Wipe its data dir and re-run to start over (DESTRUCTIVE)."
+      when: seed_initialized and not (openbao.force_reinit | default(false))
+
+    - name: Initialize the cluster -> recovery-keys JSON on disk (0600)
+      ansible.builtin.shell: |
+        docker exec openbao bao operator init \
+          -recovery-shares={{ openbao.recovery_shares }} -recovery-threshold={{ openbao.recovery_threshold }} \
+          -format=json > {{ seed_dir }}/cluster-init.json
+        chmod 600 {{ seed_dir }}/cluster-init.json
+      when: not seed_initialized
+      no_log: true
+      changed_when: true
+
+    - name: Verify cluster-init.json actually captured the init output
+      # A restart-looping container can let "docker exec" return 0 with no
+      # output, leaving an empty cluster-init.json and — critically — no
+      # recovery keys on disk. Fail loudly instead of proceeding to a
+      # cluster whose last-resort unseal material was never written.
+      ansible.builtin.command: >
+        python3 -c "import json; d=json.load(open('{{ seed_dir }}/cluster-init.json'));
+        assert d.get('recovery_keys_b64') or d.get('keys_b64'), 'no recovery keys in output'"
+      register: cluster_init_check
+      changed_when: false
+      no_log: true
+      when: not seed_initialized
+
+    - name: Abort if the init output is missing or empty
+      ansible.builtin.fail:
+        msg: >-
+          cluster-init.json is empty or malformed — the cluster was not
+          initialized (the seed was likely unstable during init). Wipe the
+          seed data dir ({{ seed_dir }}/data) and re-run this play.
+      when: not seed_initialized and cluster_init_check.rc != 0
+
+    - name: Restart the seed so it auto-unseals via the seal node
+      ansible.builtin.shell: |
+        docker compose -f {{ seed_dir }}/docker-compose.yml down
+        docker compose -f {{ seed_dir }}/docker-compose.yml up -d
+      when: not seed_initialized
+      changed_when: true
+
+    - name: Wait until the seed reports unsealed
+      ansible.builtin.shell: docker exec openbao bao status -format=json | grep -Eq '"sealed"[[:space:]]*:[[:space:]]*false'
+      register: seed_unseal
+      until: seed_unseal.rc == 0
+      retries: 60
+      delay: 10
+      when: not seed_initialized

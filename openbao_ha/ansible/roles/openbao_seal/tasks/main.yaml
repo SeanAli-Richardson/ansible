@@ -1,0 +1,44 @@
+---
+# Provision the seal node (a second container on the seed host unless it
+# moves to its own host). Idempotent: overwrites config/certs from templates.
+
+- name: Set the seal FQDN fact
+  ansible.builtin.set_fact:
+    openbao_seal_fqdn: "{{ hostvars[groups['openbao_seal'][0]].openbao_node_fqdn }}"
+
+- name: Ensure seal data + config directories
+  ansible.builtin.file:
+    path: "{{ openbao.base_dir }}/bao-seal/{{ item }}"
+    state: directory
+    owner: "{{ openbao.server_uid }}"
+    group: "{{ openbao.server_gid }}"
+    mode: "0750"
+  loop: [data, config]
+
+- name: Render the seal openbao.hcl
+  ansible.builtin.template:
+    src: openbao.hcl.j2
+    dest: "{{ openbao.base_dir }}/bao-seal/config/openbao.hcl"
+    owner: "{{ openbao.server_uid }}"
+    group: "{{ openbao.server_gid }}"
+    mode: "0640"
+
+- name: Render the seal docker-compose.yml
+  ansible.builtin.template:
+    src: docker-compose.yml.j2
+    dest: "{{ openbao.base_dir }}/bao-seal/docker-compose.yml"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Copy CA + seal cert + seal key
+  ansible.builtin.copy:
+    src: "{{ openbao.certs_dir }}/{{ item }}"
+    dest: "{{ openbao.base_dir }}/bao-seal/config/{{ item }}"
+    owner: "{{ openbao.server_uid }}"
+    group: "{{ openbao.server_gid }}"
+    mode: "0600"
+  loop:
+    - ca.crt
+    - bao-seal.crt
+    - bao-seal.key

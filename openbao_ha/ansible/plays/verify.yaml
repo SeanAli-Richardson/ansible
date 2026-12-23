@@ -1,0 +1,55 @@
+---
+# Play 6 — post-init verification (safe; no containers stopped).
+#
+# Two plays:
+#   1) every node reports unsealed
+#   2) on the seed: Raft peer table (expect 5 voters) + KV v2 smoke test
+#
+# The deeper destructive failover drills are intentionally kept manual in the
+# top-level README ("Verification drills") — they stop containers and must be
+# run deliberately in a maintenance window.
+- name: Verify all nodes are unsealed
+  hosts: openbao_cluster
+  become: true
+  tags: [verify]
+  tasks:
+    - name: Each node reports sealed=false
+      ansible.builtin.shell: docker exec openbao bao status -format=json | grep -Eq '"sealed"[[:space:]]*:[[:space:]]*false'
+      register: st
+      failed_when: st.rc != 0
+      changed_when: false
+
+- name: Verify the cluster (peer table + KV smoke) on the seed
+  hosts: openbao_seed
+  become: true
+  tags: [verify]
+  tasks:
+    - name: Raft peer table
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ROOT=$(python3 -c "import json; print(json.load(open('{{ openbao.base_dir }}/bao-01/cluster-init.json'))['root_token'])")
+        docker exec -e BAO_TOKEN="$ROOT" openbao bao operator raft list-peers
+      register: peers
+      changed_when: false
+
+    - name: Confirm exactly 5 voters in the table
+      ansible.builtin.assert:
+        that:
+          - (peers.stdout_lines | select('match', '^bao-') | list | length) == 5
+        fail_msg: "Expected 5 voters in the Raft peer table — got a different count."
+        success_msg: "Raft peer table shows 5 voters."
+
+    - name: KV v2 smoke test (enable + put + get)
+      # Idempotent: 'secrets enable' hard-fails when kv/ is already mounted
+      # (verify may re-run on a live cluster), so enable only when missing.
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ROOT=$(python3 -c "import json; print(json.load(open('{{ openbao.base_dir }}/bao-01/cluster-init.json'))['root_token'])")
+        if docker exec -e BAO_TOKEN="$ROOT" openbao bao secrets list -format=json | grep -Eq '"kv/"[[:space:]]*:'; then
+          echo "kv/ already enabled — skipping enable"
+        else
+          docker exec -e BAO_TOKEN="$ROOT" openbao bao secrets enable -path=kv/ -version=2 kv
+        fi
+        docker exec -e BAO_TOKEN="$ROOT" openbao bao kv put -mount=kv smoke check=openbao-e2e-ok
+        docker exec -e BAO_TOKEN="$ROOT" openbao bao kv get -mount=kv smoke
+      changed_when: false

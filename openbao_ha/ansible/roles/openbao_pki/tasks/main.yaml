@@ -1,0 +1,57 @@
+---
+# Generate the PKI (CA + per-node + seal server certs) ON THE CONTROLLER.
+#
+# Not idempotent: it regenerates private keys. Run for the initial deploy and
+# again on PKI rotation (then redistribute + rolling-restart, see README).
+# Uses only the repo's own generate-certs.sh (no external dependencies).
+
+- name: Build the node FQDN list (node order) + seal FQDN
+  ansible.builtin.set_fact:
+    openbao_pki_node_fqdns: "{{ groups['openbao_cluster'] | map('extract', hostvars, 'openbao_node_fqdn') | list | join(' ') }}"
+    openbao_pki_seal_fqdn: "{{ hostvars[groups['openbao_seal'][0]].openbao_node_fqdn }}"
+
+- name: Ensure the controller cert output directory exists
+  ansible.builtin.file:
+    path: "{{ openbao.certs_dir }}"
+    state: directory
+    mode: "0750"
+
+- name: Warn when the FortiADC VIP IP is still unset
+  ansible.builtin.debug:
+    msg: >-
+      openbao.vip_ip is empty — generating certs WITHOUT the VIP IP SAN.
+      Once the FortiADC VIP is assigned, set openbao.vip_ip in
+      inventory/group_vars/all.yaml, re-run plays/pki.yaml, then rotate the
+      certs to the nodes (README: certificate rotation).
+  when: openbao.vip_ip | default('') | length == 0
+
+- name: Generate the CA + server certs (controller)
+  ansible.builtin.command:
+    argv:
+      - bash
+      - "{{ openbao.reposrc_dir }}/generate-certs.sh"
+  environment:
+    BAO_OUT: "{{ openbao.certs_dir }}"
+    BAO_VIP_FQDN: "{{ openbao.vip_fqdn }}"
+    BAO_VIP_IP: "{{ openbao.vip_ip | default('') }}"
+    BAO_NODE_FQDNS: "{{ openbao_pki_node_fqdns }}"
+    BAO_SEAL_FQDN: "{{ openbao_pki_seal_fqdn }}"
+    BAO_CA_DAYS: "{{ openbao.ca_days | string }}"
+    BAO_CERT_DAYS: "{{ openbao.server_cert_days | string }}"
+  no_log: true
+  # keys are created each run; report as changed only when the cert files are
+  # (re)written by the script.
+
+- name: Confirm the expected key files were produced
+  ansible.builtin.stat:
+    path: "{{ openbao.certs_dir }}/{{ item }}"
+  register: pki_stat
+  failed_when: not pki_stat.stat.exists
+  loop:
+    - ca.crt
+    - bao-01.crt
+    - bao-01.key
+    - bao-05.crt
+    - bao-05.key
+    - bao-seal.crt
+    - bao-seal.key

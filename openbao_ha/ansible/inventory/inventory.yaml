@@ -1,0 +1,58 @@
+---
+# OpenBao HA — standalone Ansible inventory (WORK network).
+#
+# 5 SLES 15 SP7 node hosts. The seal node is a 6th container co-located on
+# bao-01 (openbao_seal group). Everything runs over SSH only; nothing here
+# reaches back to any external system (Gitea, home lab, etc.).
+#
+# Per-host vars:
+#   ansible_host        node IP
+#   openbao_node_id     Raft node_id + dir/cert name (bao-01 .. bao-05)
+#   openbao_node_fqdn   host FQDN (used for certs, cluster_addr, SNI)
+#   openbao_is_seed     true only on the bootstrap node (no retry_join)
+#   openbao_runs_seal   true on the host that also runs the seal container
+all:
+  children:
+    openbao_cluster:
+      hosts:
+        bao-01:
+          ansible_host: 172.16.20.124
+          openbao_node_id: bao-01
+          openbao_node_fqdn: ca-wpg-openbao-01.richardson.ca
+          openbao_is_seed: true
+          openbao_runs_seal: true
+        bao-02:
+          ansible_host: 172.16.20.125
+          openbao_node_id: bao-02
+          openbao_node_fqdn: ca-wpg-openbao-02.richardson.ca
+        bao-03:
+          ansible_host: 172.16.20.126
+          openbao_node_id: bao-03
+          openbao_node_fqdn: ca-wpg-openbao-03.richardson.ca
+        bao-04:
+          ansible_host: 172.16.20.127
+          openbao_node_id: bao-04
+          openbao_node_fqdn: ca-wpg-openbao-04.richardson.ca
+        bao-05:
+          ansible_host: 172.16.20.128
+          openbao_node_id: bao-05
+          openbao_node_fqdn: ca-wpg-openbao-05.richardson.ca
+
+    # The seal container host. If the seal ever moves to its own host, add it
+    # here and set openbao_runs_seal on that host instead.
+    openbao_seal:
+      hosts:
+        bao-01: {}
+
+    # The Raft seed (bootstrap) node — deliberately has no retry_join.
+    openbao_seed:
+      hosts:
+        bao-01: {}
+
+    # The four followers (all have retry_join to the full cluster).
+    openbao_nonseed:
+      hosts:
+        bao-02: {}
+        bao-03: {}
+        bao-04: {}
+        bao-05: {}

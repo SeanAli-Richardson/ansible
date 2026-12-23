@@ -1,0 +1,11 @@
+---
+# Play 1 — generate the PKI on the controller.
+# Runs locally (no node access needed). Regenerates keys: run for initial
+# deploy and on rotation.
+- name: Generate the OpenBao HA PKI on the controller
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  roles:
+    - openbao_pki

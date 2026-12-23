@@ -1,0 +1,81 @@
+---
+# Provision ONE OpenBao node host: data/config/secrets dirs, templated
+# openbao.hcl + docker-compose.yml, and the CA + node certs.
+#
+# Idempotent: re-running overwrites config/certs from the current templates.
+# This role touches only this node's directory.
+
+- name: Set derived facts (cluster FQDN list + seal FQDN)
+  ansible.builtin.set_fact:
+    openbao_cluster_fqdns: "{{ groups['openbao_cluster'] | map('extract', hostvars, 'openbao_node_fqdn') | list }}"
+    openbao_seal_fqdn: "{{ hostvars[groups['openbao_seal'][0]].openbao_node_fqdn }}"
+
+- name: Ensure node data + config directories
+  ansible.builtin.file:
+    path: "{{ openbao.base_dir }}/{{ openbao_node_id }}/{{ item }}"
+    state: directory
+    owner: "{{ openbao.server_uid }}"
+    group: "{{ openbao.server_gid }}"
+    mode: "0750"
+  loop: [data, config]
+
+- name: Ensure node secrets directory
+  ansible.builtin.file:
+    path: "{{ openbao.base_dir }}/{{ openbao_node_id }}/secrets"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+# Placeholder so `docker compose config` can validate the rendered compose file
+# on the FIRST run: the compose template declares `env_file: ./secrets/seal.env`
+# but the real token file only exists after seal_init + cluster_seed/join have
+# distributed it. force=false means an existing (real) seal.env is never
+# touched on re-provision; the later copy tasks overwrite the placeholder.
+- name: Ensure the seal.env placeholder exists (empty BAO_TOKEN, no secret)
+  ansible.builtin.copy:
+    content: "BAO_TOKEN=\n"
+    dest: "{{ openbao.base_dir }}/{{ openbao_node_id }}/secrets/seal.env"
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+
+- name: Render openbao.hcl
+  ansible.builtin.template:
+    src: openbao.hcl.j2
+    dest: "{{ openbao.base_dir }}/{{ openbao_node_id }}/config/openbao.hcl"
+    owner: "{{ openbao.server_uid }}"
+    group: "{{ openbao.server_gid }}"
+    mode: "0640"
+
+- name: Render docker-compose.yml
+  ansible.builtin.template:
+    src: docker-compose.yml.j2
+    dest: "{{ openbao.base_dir }}/{{ openbao_node_id }}/docker-compose.yml"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Copy CA + node cert
+  ansible.builtin.copy:
+    src: "{{ openbao.certs_dir }}/{{ item }}.crt"
+    dest: "{{ openbao.base_dir }}/{{ openbao_node_id }}/config/{{ item }}.crt"
+    owner: "{{ openbao.server_uid }}"
+    group: "{{ openbao.server_gid }}"
+    mode: "0644"
+  loop: [ca, "{{ openbao_node_id }}"]
+
+- name: Copy the node private key (0600, readable only by the container uid)
+  ansible.builtin.copy:
+    src: "{{ openbao.certs_dir }}/{{ openbao_node_id }}.key"
+    dest: "{{ openbao.base_dir }}/{{ openbao_node_id }}/config/{{ openbao_node_id }}.key"
+    owner: "{{ openbao.server_uid }}"
+    group: "{{ openbao.server_gid }}"
+    mode: "0600"
+
+- name: Validate the rendered compose file
+  ansible.builtin.command:
+    cmd: "docker compose -f {{ openbao.base_dir }}/{{ openbao_node_id }}/docker-compose.yml config -q"
+  when: openbao.validate_compose | default(true)
+  changed_when: false

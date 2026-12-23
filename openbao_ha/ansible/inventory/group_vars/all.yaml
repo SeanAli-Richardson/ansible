@@ -1,0 +1,50 @@
+---
+# Shared variables for the standalone OpenBao HA Ansible project.
+# The `openbao` config dict applies to every host (all group), including the
+# controller (localhost), which runs the PKI play. Connection/become settings
+# for the node hosts live in group_vars/openbao_cluster.yaml so they do NOT
+# leak onto the controller. No external roles / collections are used.
+
+openbao:
+  # --- where things live on the node hosts ---
+  base_dir: /opt/openbao-ha
+  image: openbao/openbao:2.7.3
+
+  # --- front door (FortiADC) ---
+  # VIP FQDN is fixed. The VIP IP is TBD until it is assigned on the FortiADC
+  # HA pair (same 172.16.20.0/24 as the nodes). Until it is set, the certs are
+  # generated WITHOUT the VIP IP SAN; set it, then regenerate + rotate.
+  vip_fqdn: openbao.richardson.ca
+  vip_ip: ""
+
+  # --- ports (host-side) ---
+  node_api: 8200
+  node_raft: 8201
+  seal_api: 8210
+  seal_raft: 8211
+
+  # --- container uid/gid (the openbao image runs as 100:1000) ---
+  server_uid: 100
+  server_gid: 1000
+
+  # --- PKI (controller-side) ---
+  ca_days: 3650
+  server_cert_days: 825
+
+  # --- seals / shares ---
+  seal_shares: 5
+  seal_threshold: 3
+  recovery_shares: 5
+  recovery_threshold: 3
+
+  # --- behaviour toggles ---
+  install_docker: false        # true -> provision auto-installs Docker+Compose
+  docker_install_cmd: "zypper --non-interactive install -y docker"
+  configure_firewall: false    # reserved; see provision (documented, not auto)
+  validate_compose: true       # run `docker compose config -q` after templating
+  force_reinit: false          # DESTRUCTIVE: allow re-init over existing data
+
+  # --- controller-side paths (derived from where the playbook is run) ---
+  certs_dir:   "{{ playbook_dir | dirname }}/certs"
+  secrets_dir: "{{ playbook_dir | dirname }}/secrets"
+  reposrc_dir: "{{ playbook_dir | dirname | dirname }}"

@@ -1,0 +1,5 @@
+# Generated / secret artifacts — never commit these.
+# PKI output (ansible/plays/pki.yaml) and the fetched seal token live here.
+certs/
+secrets/
+*.retry

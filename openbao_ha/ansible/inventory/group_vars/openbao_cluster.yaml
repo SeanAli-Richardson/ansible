@@ -1,0 +1,15 @@
+---
+# Connection / privilege escalation for the 5 node hosts (SLES 15 SP7).
+#
+# Scoped to the openbao_cluster group on purpose: these must NOT apply to the
+# controller (localhost), which runs the PKI play as the invoking user. A
+# root-owned cert tree on the controller would break the later copy step.
+#
+# If root SSH is disabled on your fleet, set ansible_user to your fleet admin
+# user; ansible_become escalates to root on the nodes.
+ansible_user: root
+ansible_become: true
+ansible_become_method: sudo
+ansible_become_user: root
+ansible_python_interpreter: /usr/bin/python3
+ansible_ssh_common_args: "-o StrictHostKeyChecking=accept-new"

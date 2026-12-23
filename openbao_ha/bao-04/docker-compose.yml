@@ -1,0 +1,39 @@
+# OpenBao node bao-04 — one of a 5-node integrated-storage (Raft) cluster.
+# Runbook: ../README.md   |   This dir lands in /opt/openbao-ha/bao-04 on host ca-wpg-openbao-04.richardson.ca
+name: bao-04
+services:
+  openbao:
+    image: openbao/openbao:2.7.3
+    container_name: openbao
+    command: ["server"]
+    # Short hostname, deliberately NOT the node FQDN: when the seal container
+    # co-locates on this host, the seal address in openbao.hcl is the node's
+    # own FQDN, and a container hostname equal to that FQDN makes Docker's
+    # /etc/hosts entry resolve it to the container's own bridge IP — the
+    # transit-seal connection is then refused (connection loop to self).
+    # The FQDN is still used in the config and resolves via DNS to the host.
+    hostname: "ca-wpg-openbao-04"
+    restart: unless-stopped
+    ports:
+      - "8200:8200"   # API + UI
+      - "8201:8201"   # Raft cluster transport (peer traffic — firewall to the other 4 nodes)
+    volumes:
+      - ./data:/openbao/file          # Raft data dir (created + owned 100:1000 by the node role)
+      - ./config:/openbao/config:ro  # openbao.hcl + TLS certs (ca.crt, bao-04.crt, bao-04.key)
+    env_file:
+      - ./secrets/seal.env            # BAO_TOKEN for the transit seal — never in the config file
+    environment:
+      BAO_ADDR: "https://127.0.0.1:8200"
+      BAO_CACERT: "/openbao/config/ca.crt"
+      SKIP_CHOWN: "1"
+    healthcheck:
+      interval: "30s"
+      timeout: "10s"
+      retries: 5
+      start_period: "120s"
+      # Whitespace-tolerant grep: OpenBao pretty-prints JSON ("sealed": false,
+      # with a space after the colon), so a compact '"sealed":false' pattern
+      # never matches. And the flag goes AFTER the subcommand: OpenBao's CLI
+      # rejects the vault-style "bao -format=json status" ("Invalid flags
+      # before the subcommand").
+      test: ["CMD-SHELL", "bao status -format=json 2>/dev/null | grep -Eq '\"sealed\"[[:space:]]*:[[:space:]]*false'"]

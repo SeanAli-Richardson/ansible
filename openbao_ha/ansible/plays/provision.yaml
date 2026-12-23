@@ -1,0 +1,46 @@
+---
+# Play 2 — provision every node host: dirs, templated config/compose, certs.
+# Idempotent. The seal container dir is provisioned on the host that has
+# openbao_runs_seal (default bao-01).
+#
+# Prereq note: Docker Engine + Compose v2 + python3 must be present on each
+# node. By default this play checks and ABORTS with a clear message if Docker
+# is missing; set openbao.install_docker: true (with a correct
+# openbao.docker_install_cmd for your SLES/SUSE-Manager setup) to auto-install.
+- name: Provision the OpenBao node hosts
+  hosts: openbao_cluster
+  become: true
+  pre_tasks:
+    - name: Prereq — check Docker engine + Compose v2
+      ansible.builtin.shell: docker version >/dev/null 2>&1 && docker compose version >/dev/null 2>&1
+      register: docker_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Prereq — install Docker + Compose v2 (SLES 15 SP7) when enabled
+      ansible.builtin.command: "{{ openbao.docker_install_cmd | default('zypper --non-interactive install -y docker') }}"
+      when: openbao.install_docker | default(false) and docker_ok.rc != 0
+
+    - name: Prereq — abort if Docker is still missing
+      ansible.builtin.fail:
+        msg: >-
+          Docker engine/compose not found on this host. Pre-install it
+          (openbao.docker_install_cmd via SUSE Manager channel, or the repo of
+          your choice) and re-run, or set openbao.install_docker: true with a
+          valid openbao.docker_install_cmd.
+      when: docker_ok.rc != 0 and not (openbao.install_docker | default(false))
+
+    - name: Prereq — check python3 (used to parse the init JSON on-node)
+      ansible.builtin.command: python3 --version
+      register: py3
+      failed_when: py3.rc > 0
+
+  tasks:
+    - name: Provision the node (config + certs)
+      ansible.builtin.import_role:
+        name: openbao_node
+
+    - name: Provision the seal container (this host also runs the seal)
+      ansible.builtin.import_role:
+        name: openbao_seal
+      when: openbao_runs_seal | default(false)

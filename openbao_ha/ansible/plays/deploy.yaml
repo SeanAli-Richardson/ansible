@@ -1,0 +1,20 @@
+---
+# Full OpenBao HA deployment.
+#
+#   cd ansible
+#   ansible-playbook -i inventory/inventory.yaml plays/deploy.yaml
+#
+# Order: PKI -> provision -> seal init -> seed bootstrap -> follower join ->
+# verify. The one-time init plays (seal_init, cluster_seed) self-guard and
+# refuse to re-initialize an existing cluster, so re-running deploy after a
+# config/cert change is safe — but to re-provision only, run:
+#
+#   ansible-playbook -i inventory/inventory.yaml plays/provision.yaml
+#
+# The destructive failover drills are NOT part of this play (see README).
+- import_playbook: pki.yaml
+- import_playbook: provision.yaml
+- import_playbook: seal_init.yaml
+- import_playbook: cluster_seed.yaml
+- import_playbook: cluster_join.yaml
+- import_playbook: verify.yaml

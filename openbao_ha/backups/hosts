@@ -1,0 +1,18 @@
+# OpenBao host inventory for backup/restore automation.
+# Format: role|node_id|host|container
+#   role      cluster | seal
+#   node_id   the raft node_id from the node's config (also used for
+#             remove-peer/add-peer and data-dir naming)
+#   host      FQDN of the host the container runs on ("local" when
+#             BAO_LOCAL_MODE=1 — single machine test cluster)
+#   container docker container name
+#
+# Convention: host data dir is /opt/openbao-ha/<node_id>/data on `host`.
+# Override the prefix with BAO_NODE_DIR_PREFIX if your layout differs.
+
+cluster|bao-01|ca-wpg-openbao-01.richardson.ca|openbao
+cluster|bao-02|ca-wpg-openbao-02.richardson.ca|openbao
+cluster|bao-03|ca-wpg-openbao-03.richardson.ca|openbao
+cluster|bao-04|ca-wpg-openbao-04.richardson.ca|openbao
+cluster|bao-05|ca-wpg-openbao-05.richardson.ca|openbao
+seal|bao-seal|ca-wpg-openbao-01.richardson.ca|openbao-seal
