@@ -10,6 +10,10 @@
 - name: Provision the OpenBao node hosts
   hosts: openbao_cluster
   become: true
+  # NOTE: in --check mode the shell/command prereqs below are skipped and
+  # their registered vars have no 'rc'. Every guard therefore treats
+  # "rc absent" as "not checked" (never as "failed"), so --check works as a
+  # pre-flight gate. Real runs always have 'rc' present.
   pre_tasks:
     - name: Prereq — check Docker engine + Compose v2
       ansible.builtin.shell: docker version >/dev/null 2>&1 && docker compose version >/dev/null 2>&1
@@ -19,7 +23,10 @@
 
     - name: Prereq — install Docker + Compose v2 (SLES 15 SP7) when enabled
       ansible.builtin.command: "{{ openbao.docker_install_cmd | default('zypper --non-interactive install -y docker') }}"
-      when: openbao.install_docker | default(false) and docker_ok.rc != 0
+      when: >-
+        docker_ok.rc is defined
+        and docker_ok.rc != 0
+        and openbao.install_docker | default(false)
 
     - name: Prereq — abort if Docker is still missing
       ansible.builtin.fail:
@@ -28,12 +35,23 @@
           (openbao.docker_install_cmd via SUSE Manager channel, or the repo of
           your choice) and re-run, or set openbao.install_docker: true with a
           valid openbao.docker_install_cmd.
-      when: docker_ok.rc != 0 and not (openbao.install_docker | default(false))
+      when: >-
+        docker_ok.rc is defined
+        and docker_ok.rc != 0
+        and not (openbao.install_docker | default(false))
+
+    - name: Prereq — note that the Docker check was not run (check mode)
+      ansible.builtin.debug:
+        msg: >-
+          CHECK MODE: the Docker/Compose prerequisite was not executed here;
+          it will run on the real deploy. Make sure Docker Engine + Compose
+          v2 are present on the node hosts before that.
+      when: docker_ok.rc is not defined
 
     - name: Prereq — check python3 (used to parse the init JSON on-node)
       ansible.builtin.command: python3 --version
       register: py3
-      failed_when: py3.rc > 0
+      failed_when: py3.rc is defined and py3.rc > 0
 
   tasks:
     - name: Provision the node (config + certs)

@@ -16,7 +16,9 @@
     - name: Each node reports sealed=false
       ansible.builtin.shell: docker exec openbao bao status -format=json | grep -Eq '"sealed"[[:space:]]*:[[:space:]]*false'
       register: st
-      failed_when: st.rc != 0
+      # 'rc' is absent in --check mode (the shell is skipped) — only fail
+      # when the check actually ran.
+      failed_when: st.rc is defined and st.rc != 0
       changed_when: false
 
 - name: Verify the cluster (peer table + KV smoke) on the seed
@@ -24,6 +26,14 @@
   become: true
   tags: [verify]
   tasks:
+    - name: Check-mode note (functional verification needs a live run)
+      ansible.builtin.debug:
+        msg: >-
+          CHECK MODE: the functional cluster verification (5-voter peer
+          table + KV smoke) is skipped — it reads live cluster state and is
+          only meaningful in a real run (after deploy, or as a re-check).
+      when: ansible_check_mode
+
     - name: Raft peer table
       ansible.builtin.shell: |
         set -euo pipefail
@@ -31,6 +41,7 @@
         docker exec -e BAO_TOKEN="$ROOT" openbao bao operator raft list-peers
       register: peers
       changed_when: false
+      when: not ansible_check_mode
 
     - name: Confirm exactly 5 voters in the table
       ansible.builtin.assert:
@@ -38,6 +49,7 @@
           - (peers.stdout_lines | select('match', '^bao-') | list | length) == 5
         fail_msg: "Expected 5 voters in the Raft peer table — got a different count."
         success_msg: "Raft peer table shows 5 voters."
+      when: not ansible_check_mode
 
     - name: KV v2 smoke test (enable + put + get)
       # Idempotent: 'secrets enable' hard-fails when kv/ is already mounted
@@ -53,3 +65,4 @@
         docker exec -e BAO_TOKEN="$ROOT" openbao bao kv put -mount=kv smoke check=openbao-e2e-ok
         docker exec -e BAO_TOKEN="$ROOT" openbao bao kv get -mount=kv smoke
       changed_when: false
+      when: not ansible_check_mode

@@ -50,8 +50,12 @@
       no_log: true
 
     - name: Determine whether the seal is already initialized
+      # 'rc' is absent in --check mode (the status command is skipped);
+      # default(1) means "not initialized" there, so the one-time init tasks
+      # skip cleanly. The short-circuit also keeps the missing 'stdout' from
+      # being evaluated.
       ansible.builtin.set_fact:
-        seal_initialized: "{{ seal_status.rc == 0 and seal_status.stdout | regex_search('\"initialized\"[[:space:]]*:[[:space:]]*true') }}"
+        seal_initialized: "{{ seal_status.rc | default(1) == 0 and seal_status.stdout | regex_search('\"initialized\"[[:space:]]*:[[:space:]]*true') }}"
 
     - name: Refuse to re-initialize unless explicitly forced
       ansible.builtin.fail:

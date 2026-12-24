@@ -58,3 +58,7 @@
       until: node_unseal.rc == 0
       retries: 60
       delay: 10
+      # Functional wait against live state: only meaningful in a real run.
+      # In --check mode the shell is skipped, its 'rc' is absent, and the
+      # until-loop would error.
+      when: not ansible_check_mode

@@ -68,8 +68,11 @@
       no_log: true
 
     - name: Determine whether the cluster is already initialized
+      # 'rc' is absent in --check mode (the status command is skipped);
+      # default(1) means "not initialized" there. Short-circuit keeps the
+      # missing 'stdout' from being evaluated.
       ansible.builtin.set_fact:
-        seed_initialized: "{{ seed_status.rc == 0 and seed_status.stdout | regex_search('\"initialized\"[[:space:]]*:[[:space:]]*true') }}"
+        seed_initialized: "{{ seed_status.rc | default(1) == 0 and seed_status.stdout | regex_search('\"initialized\"[[:space:]]*:[[:space:]]*true') }}"
 
     - name: Refuse to re-initialize unless explicitly forced
       ansible.builtin.fail:
@@ -105,7 +108,9 @@
           cluster-init.json is empty or malformed — the cluster was not
           initialized (the seed was likely unstable during init). Wipe the
           seed data dir ({{ seed_dir }}/data) and re-run this play.
-      when: not seed_initialized and cluster_init_check.rc != 0
+      # 'rc' is absent in --check mode (the check is skipped); default(0)
+      # means "check passed" there, so the abort only fires on a real run.
+      when: not seed_initialized and ((cluster_init_check.rc | default(0)) != 0)
 
     - name: Restart the seed so it auto-unseals via the seal node
       ansible.builtin.shell: |

@@ -7,7 +7,7 @@
 #
 # If root SSH is disabled on your fleet, set ansible_user to your fleet admin
 # user; ansible_become escalates to root on the nodes.
-ansible_user: root
+ansible_user: sali-adm
 ansible_become: true
 ansible_become_method: sudo
 ansible_become_user: root

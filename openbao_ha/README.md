@@ -66,7 +66,7 @@ See `ansible/README.md` for the VIP-IP-TBD handling, the Docker prereq, and day-
 - Host OS: **SLES 15 SP7** on all five nodes, fleet-managed via SUSE Manager and fully patched (all outstanding updates applied) ahead of this deployment.
 - Docker Engine + Compose v2 on each host.
 - DNS: the 5 node FQDNs + the VIP name `openbao.richardson.ca` (→ VIP IP TBD on the FortiADC, A record, TTL ≤ 300 s) resolvable on **all** hosts and in the app VLANs.
-- Firewall: TCP 8200/8201 between the 5 hosts; TCP 8210 on node 1 reachable from the other 4 (seal API); 8200 open to the office network **for the UI**; app VLANs reach the nodes on 8200 **via the VIP (primary door) and directly (307 redirect fallback — per-node `api_addr`)**; app VLAN → node 8201 denied (see `fortiadc.md` § firewall).
+- Firewall: TCP 8200/8201 between the 5 hosts (**8200 all-pairs is load-bearing: the followers' retry-join bootstrap challenge runs over 8200 — with 8200 blocked, followers stay `sealed: true` even though the seal on 8210 is reachable and healthy**); TCP 8210 on node 1 reachable from the other 4 (seal API); 8200 open to the office network **for the UI**; app VLANs reach the nodes on 8200 **via the VIP (primary door) and directly (307 redirect fallback — per-node `api_addr`)**; app VLAN → node 8201 denied (see `fortiadc.md` § firewall).
 - A FortiADC VIP pool per `fortiadc.md` (HA pair already in place).
 - One machine with `openssl` to generate the PKI (any admin workstation or bastion). The CA + cert SANs must include every node FQDN, the VIP FQDN, and the VIP IP — `generate-certs.sh` ships with that SAN list.
 

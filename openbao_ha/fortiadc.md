@@ -88,7 +88,7 @@ that is exactly the per-node `api_addr` design in the previous section.
 | app VLANs | each node FQDN | 8200/tcp | 307 redirect fallback (per-node `api_addr`) — keep open; 8201 stays denied |
 | admin VLAN | VIP | 8200/tcp | UI + CLI via front door |
 | admin VLAN → node hosts | each node | 8200/8201/tcp | operator work (raft ops, per-node status) — optional, tighten if desired |
-| node ↔ node (all 5, all-pairs) | each node | 8200/8201/tcp | Raft transport + API + join |
+| node ↔ node (all 5, all-pairs) | each node | 8200/8201/tcp | Raft transport + API + join. Note: 8200 all-pairs is load-bearing — the retry-join bootstrap challenge runs over it; with 8200 blocked, a follower stays sealed even though the seal (8210) is reachable |
 | node → seal (4 nodes → node1 host) | node1 host | 8210/tcp | transit auto-unseal |
 | FortiADC health-check source | each node | 8200/tcp | pool health checks |
 | CheckMK probe vApp (app VLAN) | VIP | 8200/tcp | end-to-end synthetic |
