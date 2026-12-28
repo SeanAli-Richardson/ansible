@@ -6,6 +6,10 @@
 #   2) on the seed: Raft peer table (expect 5 voters) + KV v2 smoke test
 #      + ensure the auth/token mount max lease TTL
 #
+# Root token: the seed's cluster-init.json when present (fresh-build flow),
+# otherwise BAO_ROOT_TOKEN from the controller env (live-cluster runs, so
+# nothing sensitive has to sit at rest on the seed).
+#
 # The deeper destructive failover drills are intentionally kept manual in the
 # top-level README ("Verification drills") — they stop containers and must be
 # run deliberately in a maintenance window.
@@ -26,6 +30,22 @@
   hosts: openbao_seed
   become: true
   tags: [verify]
+  vars:
+    # Root token sources, in order:
+    #   1. the seed's cluster-init.json (written by the bootstrap seed play)
+    #      — keeps deploy.yaml self-contained for fresh builds;
+    #   2. BAO_ROOT_TOKEN in the controller env — preferred for live-cluster
+    #      runs, so no root token has to sit at rest on the seed.
+    root_token_file: "{{ openbao.base_dir }}/bao-01/cluster-init.json"
+    root_token_source: |
+      if [ -f "{{ root_token_file }}" ]; then
+        ROOT=$(python3 -c "import json; print(json.load(open('{{ root_token_file }}'))['root_token'])")
+      elif [ -n "{{ lookup('env', 'BAO_ROOT_TOKEN') }}" ]; then
+        ROOT="{{ lookup('env', 'BAO_ROOT_TOKEN') }}"
+      else
+        echo "No root token source: seed file {{ root_token_file }} is missing and BAO_ROOT_TOKEN is not set in the controller env." >&2
+        exit 1
+      fi
   tasks:
     - name: Check-mode note (functional verification needs a live run)
       ansible.builtin.debug:
@@ -38,11 +58,12 @@
     - name: Raft peer table
       ansible.builtin.shell: |
         set -euo pipefail
-        ROOT=$(python3 -c "import json; print(json.load(open('{{ openbao.base_dir }}/bao-01/cluster-init.json'))['root_token'])")
+        {{ root_token_source }}
         docker exec -e BAO_TOKEN="$ROOT" openbao bao operator raft list-peers
       register: peers
       changed_when: false
       when: not ansible_check_mode
+      no_log: true
 
     - name: Confirm exactly 5 voters in the table
       ansible.builtin.assert:
@@ -57,7 +78,7 @@
       # (verify may re-run on a live cluster), so enable only when missing.
       ansible.builtin.shell: |
         set -euo pipefail
-        ROOT=$(python3 -c "import json; print(json.load(open('{{ openbao.base_dir }}/bao-01/cluster-init.json'))['root_token'])")
+        {{ root_token_source }}
         if docker exec -e BAO_TOKEN="$ROOT" openbao bao secrets list -format=json | grep -Eq '"kv/"[[:space:]]*:'; then
           echo "kv/ already enabled — skipping enable"
         else
@@ -67,6 +88,7 @@
         docker exec -e BAO_TOKEN="$ROOT" openbao bao kv get -mount=kv smoke
       changed_when: false
       when: not ansible_check_mode
+      no_log: true
 
     - name: Ensure the auth/token mount max lease TTL is 2 years
       # Long-lived tokens (6m/1y expiries, 720h+ periods) exceed the system
@@ -75,7 +97,7 @@
       # every rebuild. Idempotent: read the effective value, write only on drift.
       ansible.builtin.shell: |
         set -euo pipefail
-        ROOT=$(python3 -c "import json; print(json.load(open('{{ openbao.base_dir }}/bao-01/cluster-init.json'))['root_token'])")
+        {{ root_token_source }}
         CURRENT=$(docker exec -e BAO_TOKEN="$ROOT" openbao bao read -format=json sys/mounts/auth/token/tune \
           | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['data']['max_lease_ttl'] if 'data' in d else d['max_lease_ttl'])")
         if [ "$CURRENT" != "{{ openbao.token_max_lease_ttl }}" ]; then
@@ -87,3 +109,4 @@
       register: token_mount_tune
       changed_when: "'already' not in token_mount_tune.stdout"
       when: not ansible_check_mode
+      no_log: true
