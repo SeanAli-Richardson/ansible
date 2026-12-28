@@ -4,6 +4,7 @@
 # Two plays:
 #   1) every node reports unsealed
 #   2) on the seed: Raft peer table (expect 5 voters) + KV v2 smoke test
+#      + ensure the auth/token mount max lease TTL
 #
 # The deeper destructive failover drills are intentionally kept manual in the
 # top-level README ("Verification drills") — they stop containers and must be
@@ -65,4 +66,24 @@
         docker exec -e BAO_TOKEN="$ROOT" openbao bao kv put -mount=kv smoke check=openbao-e2e-ok
         docker exec -e BAO_TOKEN="$ROOT" openbao bao kv get -mount=kv smoke
       changed_when: false
+      when: not ansible_check_mode
+
+    - name: Ensure the auth/token mount max lease TTL is 2 years
+      # Long-lived tokens (6m/1y expiries, 720h+ periods) exceed the system
+      # default max TTL, so raise the cap on the token mount. The override is
+      # persisted in cluster storage (survives restarts) and re-applied here on
+      # every rebuild. Idempotent: read the effective value, write only on drift.
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ROOT=$(python3 -c "import json; print(json.load(open('{{ openbao.base_dir }}/bao-01/cluster-init.json'))['root_token'])")
+        CURRENT=$(docker exec -e BAO_TOKEN="$ROOT" openbao bao read -format=json sys/mounts/auth/token/tune \
+          | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['data']['max_lease_ttl'] if 'data' in d else d['max_lease_ttl'])")
+        if [ "$CURRENT" != "{{ openbao.token_max_lease_ttl }}" ]; then
+          docker exec -e BAO_TOKEN="$ROOT" openbao bao write sys/mounts/auth/token/tune max_lease_ttl="{{ openbao.token_max_lease_ttl }}"
+          echo "auth/token max lease TTL set to {{ openbao.token_max_lease_ttl }}s (was ${CURRENT}s)"
+        else
+          echo "auth/token max lease TTL already {{ openbao.token_max_lease_ttl }}s"
+        fi
+      register: token_mount_tune
+      changed_when: "'already' not in token_mount_tune.stdout"
       when: not ansible_check_mode

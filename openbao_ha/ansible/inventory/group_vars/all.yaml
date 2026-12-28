@@ -37,6 +37,13 @@ openbao:
   recovery_shares: 5
   recovery_threshold: 3
 
+  # --- token TTL cap (auth/token mount) ---
+  # Max TTL/period for tokens issued by this cluster, in seconds.
+  # 63072000s = 730 days (2 years); tokens here are often long-lived (6m/1y).
+  # Enforced by plays/verify.yaml; persisted in cluster storage (survives
+  # restarts; re-applied on every rebuild).
+  token_max_lease_ttl: 63072000
+
   # --- behaviour toggles ---
   install_docker: false        # true -> provision auto-installs Docker+Compose
   docker_install_cmd: "zypper --non-interactive install -y docker"
