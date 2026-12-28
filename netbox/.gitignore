@@ -1,0 +1,8 @@
+# OpenBao handoff token: a live (least-privilege, 180-day orphan) access
+# token used to fetch the Cloudflare API token at deploy time. Temporary
+# by design: delete this file after the first successful deploy.
+openbao-access-token-handoff-file
+
+# Never commit env files holding live secrets. netbox.env and traefik.env
+# are generated on the target only, this guards against local copies.
+*.env

@@ -1,0 +1,63 @@
+# phpIPAM stack. Managed by Ansible (netbox/plays/deploy.yaml).
+# Cutover 2026-12-28: TLS moved to the Traefik ingress on
+# ca-wpg-ipam-old.richardson.ca, so the published 80/443 ports were
+# dropped and the nginx container now also sits on the shared
+# "ipam_net" network for Traefik to reach it.
+# (The obsolete top-level "version" key was dropped with Compose v5.)
+
+services:
+  nginx:
+    image: ca-wpg-harbor.richardson.ca/docker_hub/nginx:stable-alpine
+    restart: unless-stopped
+    volumes:
+      - ./app:/var/www/html
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf
+      - ./nginx/default-ssl.conf:/etc/nginx/conf.d/default-ssl.conf
+      - ./nginx/ssl:/etc/nginx/ssl
+    depends_on:
+      - php
+    env_file:
+      - .env
+    networks:
+      - default
+      - ipam
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.phpipam.rule=Host(`{{ phpipam_hostname }}`)
+      - traefik.http.routers.phpipam.entrypoints=websecure
+      - traefik.http.routers.phpipam.tls=true
+      - traefik.http.routers.phpipam.tls.certificatesresolver=le
+      - traefik.http.services.phpipam.loadbalancer.server.port=80
+
+  php:
+    image: ca-wpg-harbor.richardson.ca/infrastructure/phpipam:1.7.5-phpfix
+    restart: unless-stopped
+    volumes:
+      - ./app:/var/www/html
+    depends_on:
+      - db
+    env_file:
+      - .env
+
+  db:
+    image: ca-wpg-harbor.richardson.ca/docker_hub/mariadb:10.6
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - ./db/db_data:/var/lib/mysql
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - ./db/SCHEMA.sql:/docker-entrypoint-initdb.d/02-schema.sql
+    env_file:
+      - .env
+
+networks:
+  ipam:
+    external: true
+    name: {{ shared_network }}
+
+volumes:
+  db_data:

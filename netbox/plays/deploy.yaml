@@ -1,0 +1,297 @@
+# Deploy Netbox + Traefik ingress on ca-wpg-ipam; move phpIPAM behind
+# Traefik on ca-wpg-ipam-old.richardson.ca.
+#
+# Run from netbox/:
+#   ansible-playbook -i inventory/inventory.yaml plays/deploy.yaml
+#
+# The Cloudflare API token is read from OpenBao at run time using the
+# short-lived handoff token in ../openbao-access-token-handoff-file.
+# That token is least-privilege (read on exactly one KV path) and is
+# not persisted on the target.
+- name: Deploy Netbox + Traefik on ca-wpg-ipam
+  hosts: ipam_target
+  become: true
+  vars:
+    openbao_host: ca-wpg-openbao-01.richardson.ca
+    openbao_url: "https://{{ openbao_host }}:8200"
+    openbao_kv_path: kv/data/infrastructure/ca-wpg-ipam/cloudflare
+    openbao_secret_key: cloudflare_api_token
+    handoff_file: "{{ playbook_dir }}/../openbao-access-token-handoff-file"
+    handoff_token: "{{ (lookup('file', handoff_file) | from_json).auth.client_token }}"
+    netbox_root: /opt/netbox
+    netbox_hostname: ca-wpg-ipam.richardson.ca
+    phpipam_hostname: ca-wpg-ipam-old.richardson.ca
+    acme_email: sean.ali@richardson.ca
+    shared_network: ipam_net
+    phpipam_dir: /home/containers/docker/phpipam
+    ca_anchor_dest: /etc/pki/trust/anchors/openbao-ca.crt
+  tasks:
+    - name: Preflight (docker, compose, tools, DNS)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        docker version
+        docker compose version
+        for t in openssl curl python3; do command -v "$t"; done
+        getent hosts {{ openbao_host }} {{ netbox_hostname }} {{ phpipam_hostname }}
+      register: preflight
+      changed_when: false
+
+    - name: Install the OpenBao CA into the system trust store
+      ansible.builtin.copy:
+        src: ../ca.crt
+        dest: "{{ ca_anchor_dest }}"
+        mode: "0644"
+      register: ca_copy
+
+    - name: Refresh the system trust bundle
+      ansible.builtin.shell: /usr/sbin/update-ca-certificates
+      when: ca_copy.changed
+      changed_when: true
+
+    - name: Verify system trust reaches OpenBao (informational)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if curl -fsS --max-time 15 "{{ openbao_url }}/v1/sys/health" > /dev/null; then
+          echo "system CA trust OK"
+        else
+          echo "system CA trust not effective yet (fetch step falls back to --cacert)" >&2
+        fi
+      register: trust_check
+      failed_when: false
+      changed_when: false
+
+    - name: Create {{ netbox_root }}
+      ansible.builtin.file:
+        path: "{{ netbox_root }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Stage the OpenBao CA for the fetch step
+      ansible.builtin.copy:
+        src: ../ca.crt
+        dest: "{{ netbox_root }}/openbao-ca.crt"
+        mode: "0644"
+
+    - name: Fetch the Cloudflare API token from OpenBao
+      # The handoff token rides in a task environment variable (never
+      # in argv) and the secret lands only in /opt/netbox/traefik.env.
+      ansible.builtin.shell: |
+        set -euo pipefail
+        TMP=$(mktemp -d)
+        trap 'rm -rf "$TMP"' EXIT
+        curl -fsS --max-time 30 --cacert "{{ netbox_root }}/openbao-ca.crt" \
+          -H "X-Vault-Token: $OPENBAO_HANDOFF_TOKEN" \
+          "{{ openbao_url }}/v1/{{ openbao_kv_path }}" -o "$TMP/kv.json"
+        python3 - "$TMP/kv.json" > "$TMP/cftoken" <<'PY'
+        import json, sys
+        d = json.load(open(sys.argv[1]))
+        tok = d['data']['data']['{{ openbao_secret_key }}']
+        assert tok, 'empty cloudflare token in OpenBao secret'
+        sys.stdout.write(tok)
+        PY
+        install -m 600 -o root -g root /dev/null "{{ netbox_root }}/traefik.env"
+        {
+          printf 'CF_DNS_API_TOKEN=%s' "$(cat "$TMP/cftoken")"
+          printf '\n'
+        } > "{{ netbox_root }}/traefik.env"
+        echo "wrote {{ netbox_root }}/traefik.env"
+      environment:
+        OPENBAO_HANDOFF_TOKEN: "{{ handoff_token }}"
+      register: cf_fetch
+      no_log: true
+      changed_when: "'wrote' in cf_fetch.stdout"
+
+    - name: Check whether {{ netbox_root }}/netbox.env exists
+      ansible.builtin.stat:
+        path: "{{ netbox_root }}/netbox.env"
+      register: netbox_env
+
+    - name: Generate the Netbox secrets (first run only)
+      # Not regenerated on re-runs: rotating these would invalidate
+      # the postgres data and the Netbox SECRET_KEY.
+      # Env var names follow the netbox-docker image contract (DB_*,
+      # REDIS_*); the POSTGRES_* names exist for the postgres container
+      # init only.
+      ansible.builtin.shell: |
+        set -euo pipefail
+        SECRET_KEY=$(openssl rand -hex 48)
+        DB_PASSWORD=$(openssl rand -hex 16)
+        REDIS_PASSWORD=$(openssl rand -hex 16)
+        PEPPER=$(openssl rand -hex 32)
+        install -m 600 -o root -g root /dev/null "{{ netbox_root }}/netbox.env"
+        {
+          echo "ALLOWED_HOSTS={{ netbox_hostname }}"
+          echo "SECRET_KEY=${SECRET_KEY}"
+          echo "API_TOKEN_PEPPER_1=${PEPPER}"
+          echo "DB_HOST=netbox-db"
+          echo "DB_NAME=netbox"
+          echo "DB_USER=netbox"
+          echo "DB_PASSWORD=${DB_PASSWORD}"
+          echo "REDIS_HOST=netbox-redis"
+          echo "REDIS_PORT=6379"
+          echo "REDIS_PASSWORD=${REDIS_PASSWORD}"
+          echo "REDIS_DATABASE=0"
+          echo "REDIS_CACHE_HOST=netbox-redis"
+          echo "REDIS_CACHE_PASSWORD=${REDIS_PASSWORD}"
+          echo "REDIS_CACHE_DATABASE=1"
+          echo "TIME_ZONE=UTC"
+          echo "SKIP_SUPERUSER=true"
+          # Postgres container init uses the POSTGRES_* names.
+          echo "POSTGRES_DB=netbox"
+          echo "POSTGRES_USER=netbox"
+          echo "POSTGRES_PASSWORD=${DB_PASSWORD}"
+        } > "{{ netbox_root }}/netbox.env"
+        echo "wrote {{ netbox_root }}/netbox.env"
+      register: nb_secrets
+      when: not netbox_env.stat.exists
+      changed_when: true
+
+    - name: Write the Traefik static configuration
+      ansible.builtin.template:
+        src: traefik.yml.j2
+        dest: "{{ netbox_root }}/traefik.yml"
+        mode: "0644"
+
+    - name: Write the Netbox/Traefik compose file
+      ansible.builtin.template:
+        src: netbox-compose.yaml.j2
+        dest: "{{ netbox_root }}/compose.yaml"
+        mode: "0644"
+
+    - name: Validate the Netbox compose file
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cd "{{ netbox_root }}"
+        docker compose config > /dev/null
+        echo "netbox compose valid"
+      changed_when: false
+
+    - name: Back up the current phpIPAM compose and nginx config
+      ansible.builtin.shell: |
+        set -euo pipefail
+        STAMP=$(date +%Y%m%d-%H%M%S)
+        cp -a "{{ phpipam_dir }}/docker-compose.yaml" "{{ phpipam_dir }}/docker-compose.yaml.bak-${STAMP}"
+        cp -a "{{ phpipam_dir }}/nginx/default.conf" "{{ phpipam_dir }}/nginx/default.conf.bak-${STAMP}"
+        echo "backed up phpIPAM config (stamp ${STAMP})"
+      register: php_backup
+      changed_when: true
+
+    - name: Write the phpIPAM compose (drop published 80/443, add Traefik labels + shared network)
+      ansible.builtin.template:
+        src: phpipam-compose.yaml.j2
+        dest: "{{ phpipam_dir }}/docker-compose.yaml"
+        mode: "0644"
+
+    - name: Write the phpIPAM nginx config (CI routing on :80, protocol pass-through)
+      ansible.builtin.template:
+        src: phpipam-default.conf.j2
+        dest: "{{ phpipam_dir }}/nginx/default.conf"
+        mode: "0644"
+
+    - name: Validate the phpIPAM compose file
+      ansible.builtin.shell: |
+        set -euo pipefail
+        cd "{{ phpipam_dir }}"
+        docker compose config > /dev/null
+        echo "phpipam compose valid"
+      changed_when: false
+
+    - name: Ensure the shared Docker network exists
+      ansible.builtin.shell: docker network create {{ shared_network }}
+      register: net_create
+      failed_when: "'already exists' not in net_create.stderr"
+      changed_when: "'already exists' not in net_create.stderr"
+
+    - name: Re-apply the phpIPAM stack (recreates nginx without published ports)
+      # First, so host 80/443 are released before Traefik takes them.
+      # phpIPAM is unreachable via the host during this play; the old
+      # URL keeps working once Traefik is up.
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          cd "{{ phpipam_dir }}"
+          docker compose up -d
+        timeout: 300
+
+    - name: Pull the Netbox/Traefik images
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          cd "{{ netbox_root }}"
+          docker compose pull
+        timeout: 900
+
+    - name: Start Netbox and Traefik
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          cd "{{ netbox_root }}"
+          docker compose up -d
+        timeout: 300
+
+    - name: Wait for Netbox over HTTPS (first hit triggers ACME DNS-01)
+      # The first request makes Traefik request the Let Encrypt
+      # certificate (DNS-01 via the Cloudflare API), which can take
+      # well over a minute, so retry.
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          CODE=""
+          for i in $(seq 1 30); do
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
+              "https://{{ netbox_hostname }}/api/status/" || true)
+            if [ "$CODE" = "200" ]; then
+              echo "netbox https ok (attempt ${i})"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "netbox https smoke failed (last code: ${CODE:-none})" >&2
+          exit 1
+        timeout: 700
+      register: nb_smoke
+      changed_when: false
+
+    - name: Smoke test phpIPAM over HTTPS on the -old hostname
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          CODE=""
+          for i in $(seq 1 12); do
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
+              "https://{{ phpipam_hostname }}/" || true)
+            case "$CODE" in
+              200|301|302)
+                echo "phpipam https ok (code ${CODE}, attempt ${i})"
+                exit 0
+                ;;
+            esac
+            sleep 5
+          done
+          echo "phpipam https smoke failed (last code: ${CODE:-none})" >&2
+          exit 1
+        timeout: 300
+      register: pp_smoke
+      changed_when: false
+
+    - name: Show the final container state
+      ansible.builtin.shell: |
+        set -euo pipefail
+        docker ps
+      register: final_ps
+      changed_when: false
+
+    - name: Traefik log tail (diagnostics)
+      ansible.builtin.shell: docker logs --tail 30 netbox-traefik-1 2>&1 || true
+      register: traefik_logs
+      changed_when: false
+
+    - name: Completion notes
+      ansible.builtin.debug:
+        msg:
+          - "Netbox: https://{{ netbox_hostname }}  phpIPAM: https://{{ phpipam_hostname }}"
+          - "Create the Netbox admin: sudo docker compose -f {{ netbox_root }}/compose.yaml exec netbox /opt/netbox/netbox/manage.py createsuperuser"
+          - "Housekeeping: the handoff token is a 6-month orphan; once you are happy, either revoke it from OpenBao (root token: bao token revoke <accessor>, the accessor is in the handoff file) or just rm {{ handoff_file }} and let it expire."
+          - "phpIPAM rollback material: {{ phpipam_dir }}/docker-compose.yaml.bak-* and {{ phpipam_dir }}/nginx/default.conf.bak-*"

@@ -1,0 +1,138 @@
+# Netbox + Traefik ingress. Managed by Ansible (netbox/plays/deploy.yaml).
+# Secrets live outside this file: /opt/netbox/netbox.env and
+# /opt/netbox/traefik.env (both 0600).
+#
+# The netbox services follow the reference layout of
+# netbox-community/netbox-docker (release branch): the image carries its
+# own configuration/ at /etc/netbox/config, Granian listens on 8080, and
+# an RQ worker service handles background jobs.
+services:
+  traefik:
+    image: traefik/traefik:3.8.3
+    restart: unless-stopped
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.defaultnetwork={{ shared_network }}
+      - --providers.docker.network={{ shared_network }}
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.le.acme.email={{ acme_email }}
+      - --certificatesresolvers.le.acme.dnschallenge=true
+      - --certificatesresolvers.le.acme.dnschallenge.provider=cloudflare
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+    env_file:
+      - /opt/netbox/traefik.env
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /opt/netbox/traefik.yml:/etc/traefik/traefik.yml:ro
+      - traefik_acme:/letsencrypt
+    networks:
+      - {{ shared_network }}
+
+  netbox:
+    image: netboxcommunity/netbox:v4.7.8
+    restart: unless-stopped
+    user: "netbox:root"
+    env_file:
+      - /opt/netbox/netbox.env
+    depends_on:
+      netbox-db:
+        condition: service_healthy
+      netbox-redis:
+        condition: service_healthy
+    healthcheck:
+      test: /opt/netbox/health.sh
+      start_period: 90s
+      timeout: 3s
+      interval: 15s
+    volumes:
+      - netbox-media-files:/opt/netbox/netbox/media:rw
+      - netbox-reports-files:/opt/netbox/netbox/reports:rw
+      - netbox-scripts-files:/opt/netbox/netbox/scripts:rw
+    networks:
+      - {{ shared_network }}
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.netbox.rule=Host(`{{ netbox_hostname }}`)
+      - traefik.http.routers.netbox.entrypoints=websecure
+      - traefik.http.routers.netbox.tls=true
+      - traefik.http.routers.netbox.tls.certificatesresolver=le
+      - traefik.http.services.netbox.loadbalancer.server.port=8080
+
+  netbox-worker:
+    image: netboxcommunity/netbox:v4.7.8
+    restart: unless-stopped
+    user: "netbox:root"
+    env_file:
+      - /opt/netbox/netbox.env
+    depends_on:
+      netbox:
+        condition: service_healthy
+    command:
+      - /opt/netbox/venv/bin/python
+      - /opt/netbox/netbox/manage.py
+      - rqworker
+    healthcheck:
+      test: ps -aux | grep -v grep | grep -q rqworker || exit 1
+      start_period: 20s
+      timeout: 3s
+      interval: 15s
+    volumes:
+      - netbox-media-files:/opt/netbox/netbox/media:rw
+      - netbox-reports-files:/opt/netbox/netbox/reports:rw
+      - netbox-scripts-files:/opt/netbox/netbox/scripts:rw
+    networks:
+      - {{ shared_network }}
+
+  netbox-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file:
+      - /opt/netbox/netbox.env
+    healthcheck:
+      test: pg_isready -q -t 2 -d $$POSTGRES_DB -U $$POSTGRES_USER
+      start_period: 20s
+      timeout: 30s
+      interval: 10s
+      retries: 5
+    volumes:
+      - netbox_db_data:/var/lib/postgresql
+    networks:
+      - {{ shared_network }}
+
+  netbox-redis:
+    image: redis:7
+    restart: unless-stopped
+    env_file:
+      - /opt/netbox/netbox.env
+    # $$ so the password is expanded inside the container from the
+    # env_file, not by docker compose on the host.
+    command:
+      - sh
+      - -c
+      - redis-server --appendonly yes --requirepass $$REDIS_PASSWORD
+    healthcheck:
+      test: '[ $$(redis-cli --pass "$${REDIS_PASSWORD}" ping) = ''PONG'' ]'
+      start_period: 5s
+      timeout: 3s
+      interval: 1s
+      retries: 5
+    volumes:
+      - netbox_redis_data:/data
+    networks:
+      - {{ shared_network }}
+
+networks:
+  {{ shared_network }}:
+    name: {{ shared_network }}
+
+volumes:
+  traefik_acme:
+  netbox_db_data:
+  netbox_redis_data:
+  netbox-media-files:
+  netbox-reports-files:
+  netbox-scripts-files:

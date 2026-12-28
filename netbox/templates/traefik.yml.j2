@@ -1,0 +1,17 @@
+# Static Traefik config for the Netbox ingress. Managed by Ansible.
+# Per-host routers (netbox, phpipam) come from docker labels (dynamic provider).
+# Plain HTTP is redirected to HTTPS. ACME uses DNS-01 via the Cloudflare API,
+# so no ACME challenge endpoint is needed on :80.
+http:
+  routers:
+    redirect-to-https:
+      rule: "true"
+      entryPoints:
+        - web
+      middlewares:
+        - https-redirect
+  middlewares:
+    https-redirect:
+      redirectScheme:
+        scheme: https
+        permanent: true

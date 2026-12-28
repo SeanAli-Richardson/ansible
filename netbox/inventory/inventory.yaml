@@ -1,0 +1,9 @@
+# Target: ca-wpg-ipam (172.16.64.101), SLES 15-SP7.
+# Key auth via the session ssh-agent (sali-adm key); become: passwordless sudo.
+ipam_target:
+  hosts:
+    ca-wpg-ipam:
+      ansible_host: ca-wpg-ipam.richardson.ca
+  vars:
+    ansible_user: sali-adm
+    become: true

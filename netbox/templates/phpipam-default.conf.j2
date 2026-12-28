@@ -1,0 +1,57 @@
+# phpIPAM nginx on :80. Managed by Ansible (netbox/plays/deploy.yaml).
+# TLS terminates at Traefik; this server is the plain-HTTP upstream.
+# The routing below mirrors the old default-ssl.conf (CodeIgniter
+# front-controller fallback) so the app behaves identically behind
+# the ingress.
+server {
+    listen 80;
+    server_name {{ phpipam_hostname }};
+    root /var/www/html;
+
+    index index.php index.html;
+
+    # Serve static assets directly if they exist
+    location ~* \.(?:jpg|jpeg|gif|png|ico|css|js|woff2?|ttf|svg)$ {
+        access_log off;
+        expires 30d;
+        try_files $uri =404;
+    }
+
+    # Main app routing (CodeIgniter)
+    location / {
+        # If file/dir exists serve it; else send to index.php with original query string
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    # API routing (ensures /api/... reaches api/index.php if not a real file)
+    location /api/ {
+        try_files $uri $uri/ /api/index.php?$query_string;
+    }
+
+    # PHP handler
+    location ~ \.php$ {
+        include fastcgi_params;
+
+        fastcgi_pass php:9000;
+        fastcgi_index index.php;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+
+        # Helpful, especially for frameworks
+        fastcgi_param PATH_INFO       $fastcgi_path_info;
+        fastcgi_param PATH_TRANSLATED $document_root$fastcgi_path_info;
+        fastcgi_param QUERY_STRING    $query_string;
+
+        # TLS terminates at Traefik: pass the original protocol so
+        # CodeIgniter generates https:// URLs (CI4's isSecure()
+        # falls back to X-Forwarded-Proto when HTTPS is unset).
+        fastcgi_param HTTP_X_FORWARDED_PROTO $http_x_forwarded_proto;
+
+        # Optional tuning
+        # fastcgi_read_timeout 120s;
+    }
+
+    # Block access to hidden files (e.g., .git)
+    location ~ /\. {
+        deny all;
+    }
+}
