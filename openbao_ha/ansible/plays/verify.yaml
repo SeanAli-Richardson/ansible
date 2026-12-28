@@ -76,14 +76,16 @@
     - name: KV v2 smoke test (enable + put + get)
       # Idempotent: 'secrets enable' hard-fails when kv/ is already mounted
       # (verify may re-run on a live cluster), so enable only when missing.
-      # Presence is checked via the sys/mounts API: mount paths are JSON keys
-      # (e.g. "kv/"), a stable documented shape. Grepping the CLI 'secrets
-      # list -format=json' output instead misdetected an existing mount and
-      # fell into the enable branch (hard fail on a live cluster).
+      # Presence is checked via the sys/mounts API, where mount paths are
+      # JSON keys (e.g. "kv/") — a stable documented shape. The JSON is
+      # captured before grepping: 'grep -q' exits on the first match and can
+      # leave the producer dead on SIGPIPE, which pipefail then turns into
+      # "check failed" and misroutes into the enable branch.
       ansible.builtin.shell: |
         set -euo pipefail
         {{ root_token_source }}
-        if docker exec -e BAO_TOKEN="$ROOT" openbao bao read -format=json sys/mounts | grep -q '"kv/"'; then
+        MOUNTS_JSON=$(docker exec -e BAO_TOKEN="$ROOT" openbao bao read -format=json sys/mounts)
+        if printf '%s' "$MOUNTS_JSON" | grep -q '"kv/"'; then
           echo "kv/ already enabled — skipping enable"
         else
           docker exec -e BAO_TOKEN="$ROOT" openbao bao secrets enable -path=kv/ -version=2 kv
