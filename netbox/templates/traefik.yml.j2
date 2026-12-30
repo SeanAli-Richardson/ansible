@@ -1,17 +1,57 @@
-# Static Traefik config for the Netbox ingress. Managed by Ansible.
-# Per-host routers (netbox, phpipam) come from docker labels (dynamic provider).
-# Plain HTTP is redirected to HTTPS. ACME uses DNS-01 via the Cloudflare API,
-# so no ACME challenge endpoint is needed on :80.
-http:
-  routers:
-    redirect-to-https:
-      rule: "true"
-      entryPoints:
-        - web
-      middlewares:
-        - https-redirect
-  middlewares:
-    https-redirect:
-      redirectScheme:
-        scheme: https
-        permanent: true
+# Install (static) Traefik configuration for the Netbox ingress.
+# Managed by Ansible (netbox/plays/deploy.yaml).
+#
+# Traefik v3 splits the configuration in two. This file is the install
+# (formerly "static") configuration only. The routing configuration
+# (routers, middlewares) lives in traefik-dynamic.yml and is loaded by
+# the file provider below; an "http:" block in this file is a hard
+# error in v3 ("no valid configuration found in file").
+#
+# ACME uses DNS-01 via the Cloudflare API (token in /opt/netbox/
+# traefik.env), so no challenge endpoint is needed on :80.
+entryPoints:
+  web:
+    address: ":80"
+  websecure:
+    address: ":443"
+providers:
+  docker:
+    # "network" is the v3 name; v2's "defaultNetwork" no longer exists.
+    exposedByDefault: false
+    network: {{ shared_network }}
+  file:
+    filename: /etc/traefik/dynamic.yml
+certificatesResolvers:
+  le:
+    acme:
+      email: {{ acme_email }}
+      # One storage file per issuer (acme_storage is a play variable,
+      # paired with acme_ca_server in plays/deploy.yaml): Traefik
+      # reuses any stored cert that is not expired, regardless of
+      # caServer, so each issuer must have its own file.
+      storage: {{ acme_storage }}
+{% if acme_ca_server %}
+      # Only present for non-default issuers (staging); the production
+      # issuer is the built-in caServer default and omits this line.
+      # The if/endif tags below carry no whitespace-control dashes on
+      # purpose: a leading dash would swallow the newline after the
+      # storage line and glue dnsChallenge: onto it (a YAML error).
+      caServer: {{ acme_ca_server }}
+{% endif %}
+      dnsChallenge:
+        provider: cloudflare
+        # The local propagation check can never pass on this network:
+        # the container's default DNS answers "NS richardson.ca" with
+        # the internal master (wpgnsmaster), which never carries the
+        # _acme-challenge records, and plain 53/udp to public
+        # resolvers is blocked. So the check is disabled, and the
+        # record is given 60s to propagate through Cloudflare's
+        # nameservers before Traefik notifies the CA - which
+        # validates the public TXT record itself.
+        propagation:
+          disableChecks: true
+          # The key is plural in v3: the docs prose says
+          # "delayBeforeCheck" (singular) in the description, but the
+          # option itself is delayBeforeChecks - the singular is
+          # rejected with "field not found".
+          delayBeforeChecks: 60s

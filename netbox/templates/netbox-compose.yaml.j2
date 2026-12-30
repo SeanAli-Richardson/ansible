@@ -8,19 +8,12 @@
 # an RQ worker service handles background jobs.
 services:
   traefik:
-    image: traefik/traefik:3.8.3
+    image: traefik:v3.8.3
     restart: unless-stopped
-    command:
-      - --providers.docker=true
-      - --providers.docker.exposedbydefault=false
-      - --providers.docker.defaultnetwork={{ shared_network }}
-      - --providers.docker.network={{ shared_network }}
-      - --entrypoints.web.address=:80
-      - --entrypoints.websecure.address=:443
-      - --certificatesresolvers.le.acme.email={{ acme_email }}
-      - --certificatesresolvers.le.acme.dnschallenge=true
-      - --certificatesresolvers.le.acme.dnschallenge.provider=cloudflare
-      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+    # All install (static) configuration lives in /opt/netbox/traefik.yml
+    # (mounted below); the routing config is in
+    # /opt/netbox/traefik-dynamic.yml via the file provider. No CLI
+    # flags, so the file is the single source of truth.
     env_file:
       - /opt/netbox/traefik.env
     ports:
@@ -28,6 +21,11 @@ services:
       - "443:443"
     volumes:
       - /opt/netbox/traefik.yml:/etc/traefik/traefik.yml:ro
+      - /opt/netbox/traefik-dynamic.yml:/etc/traefik/dynamic.yml:ro
+      # The docker provider discovers the labelled containers (netbox,
+      # phpipam nginx) through the daemon socket; without this mount it
+      # just logs "failed to connect to the docker API".
+      - /var/run/docker.sock:/var/run/docker.sock:ro
       - traefik_acme:/letsencrypt
     networks:
       - {{ shared_network }}
@@ -59,7 +57,9 @@ services:
       - traefik.http.routers.netbox.rule=Host(`{{ netbox_hostname }}`)
       - traefik.http.routers.netbox.entrypoints=websecure
       - traefik.http.routers.netbox.tls=true
-      - traefik.http.routers.netbox.tls.certificatesresolver=le
+      # v3 label name is tls.certresolver (v2's tls.certificatesresolver
+      # is rejected and makes Traefik skip the whole container).
+      - traefik.http.routers.netbox.tls.certresolver=le
       - traefik.http.services.netbox.loadbalancer.server.port=8080
 
   netbox-worker:
@@ -125,9 +125,12 @@ services:
     networks:
       - {{ shared_network }}
 
+# Created out-of-band by the deploy play (docker network create) and shared
+# with the phpIPAM stack; declared external so compose neither creates nor
+# owns it (down will not remove it).
 networks:
   {{ shared_network }}:
-    name: {{ shared_network }}
+    external: true
 
 volumes:
   traefik_acme:

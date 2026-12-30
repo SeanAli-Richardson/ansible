@@ -8,7 +8,7 @@ certificates via ACME DNS-01 challenges using the Cloudflare API.
 | Service | Image | Notes |
 |---|---|---|
 | Netbox | `netboxcommunity/netbox:v4.7.8` | web app + RQ worker, Granian on 8080 |
-| Traefik | `traefik/traefik:3.8.3` | owns host 80/443, Cloudflare DNS-01 resolver |
+| Traefik | `traefik:v3.8.3` | owns host 80/443, Cloudflare DNS-01 resolver |
 | PostgreSQL | `postgres:16-alpine` | Netbox only |
 | Redis | `redis:7` | password-protected, db 0 (cache) + db 1 (sessions) |
 | phpIPAM | `.../phpipam:1.7.5-phpfix` (harbor) | existing stack, re-pointed at the ingress |
@@ -42,13 +42,15 @@ Endpoints after the deploy:
    Redis password, `ALLOWED_HOSTS`, and the `DB_*` / `REDIS_*` /
    `REDIS_CACHE_*` wiring. Not regenerated on re-runs: rotating these
    would invalidate the database and Django state.
-5. **Config files** - writes `/opt/netbox/traefik.yml` (static Traefik:
-   :80 redirects to HTTPS, ACME resolver `le` with DNS-01 via
-   Cloudflare, ACME email `sean.ali@richardson.ca`) and
-   `/opt/netbox/compose.yaml` (Traefik + netbox + netbox-worker +
-   postgres + redis on the shared `ipam_net` network; Netbox is exposed
-   to Traefik via docker labels only, no published ports). Both files
-   are validated with `docker compose config`.
+5. **Config files** - writes `/opt/netbox/traefik.yml` (install/static
+   Traefik config: entrypoints, docker + file providers, ACME resolver
+   `le` with DNS-01 via Cloudflare, ACME email
+   `sean.ali@richardson.ca`), `/opt/netbox/traefik-dynamic.yml`
+   (routing config loaded by the file provider: :80 redirects to
+   HTTPS) and `/opt/netbox/compose.yaml` (Traefik + netbox +
+   netbox-worker + postgres + redis on the shared `ipam_net` network;
+   Netbox is exposed to Traefik via docker labels only, no published
+   ports). `compose.yaml` is validated with `docker compose config`.
 6. **phpIPAM cutover** - in `/home/containers/docker/phpipam`:
    - backs up `docker-compose.yaml` and `nginx/default.conf` to
      timestamped `.bak` files (a fresh stamp per run; never read the
@@ -100,13 +102,19 @@ up to a couple of minutes while its certificate is issued.
 
 ## How to run
 
+Run from a shell where the key is already loaded in the ssh-agent
+(e.g. after `eval $(ssh-agent -s)` + `ssh-add`, which export
+`SSH_AUTH_SOCK` in that shell):
+
 ```bash
 cd /home/sali-adm/source/ansible/netbox
-
-# make sure the sali-adm key is in the session ssh-agent, then:
-export SSH_AUTH_SOCK=/tmp/ssh-XXXXXX/agent.PID   # your agent socket
 ansible-playbook -i inventory/inventory.yaml plays/deploy.yaml
 ```
+
+If the agent was started in a different session (so `SSH_AUTH_SOCK` is
+not set in the current shell), point at its socket first, e.g.
+`export SSH_AUTH_SOCK=/tmp/ssh-XXXXXX/agent.PID`, and verify with
+`ssh-add -l`.
 
 The play is safe to re-run: `netbox.env` is only generated when absent,
 the compose files are re-rendered idempotently, and `docker compose
@@ -159,8 +167,9 @@ sudo docker compose up -d   # republishes 80/443 with the old richardson.ca cert
 ```
 
 Netbox/Traefik can be stopped separately with
-`sudo docker compose -f /opt/netbox/compose.yaml down` (the `ipam_net`
-network cannot be removed while the phpIPAM nginx is attached to it).
+`sudo docker compose -f /opt/netbox/compose.yaml down`. The `ipam_net`
+network is declared external in both compose files, so neither `down`
+will remove it.
 
 ## Project layout
 
@@ -174,10 +183,12 @@ netbox/
   plays/deploy.yaml                       # the deploy play
   templates/netbox-compose.yaml.j2        # /opt/netbox/compose.yaml
   templates/traefik.yml.j2                # /opt/netbox/traefik.yml
+  templates/traefik-dynamic.yml.j2        # /opt/netbox/traefik-dynamic.yml
   templates/phpipam-compose.yaml.j2       # /home/containers/docker/phpipam/docker-compose.yaml
   templates/phpipam-default.conf.j2       # /home/containers/docker/phpipam/nginx/default.conf
 ```
 
 On the target, `/opt/netbox` holds `compose.yaml`, `traefik.yml`,
-`netbox.env` (0600) and `traefik.env` (0600); docker state lives in the
-named volumes of the `netbox` compose project.
+`traefik-dynamic.yml`, `netbox.env` (0600) and `traefik.env` (0600);
+docker state lives in the named volumes of the `netbox` compose
+project.

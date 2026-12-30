@@ -1,0 +1,32 @@
+# Routing (dynamic) Traefik configuration, loaded by the file provider
+# enabled in traefik.yml. Managed by Ansible (netbox/plays/deploy.yaml).
+#
+# Per-host routers (netbox, phpipam) come from docker labels via the
+# docker provider; this file only carries the global HTTP -> HTTPS
+# redirect.
+http:
+  routers:
+    redirect-to-https:
+      # v3 rule syntax has no "true" constant ("true is not defined");
+      # PathPrefix(/) is the catch-all for this entrypoint.
+      rule: "PathPrefix(`/`)"
+      entryPoints:
+        - web
+      # v3 requires every router to name a service (v2's implicit
+      # same-name service no longer exists). The redirect middleware
+      # answers the request before any service is contacted, so this
+      # service is a placeholder that is never reached.
+      service: redirect-target
+      middlewares:
+        - https-redirect
+  services:
+    redirect-target:
+      loadBalancer:
+        servers:
+          # Discard port; never dialed.
+          - url: "http://127.0.0.1:9"
+  middlewares:
+    https-redirect:
+      redirectScheme:
+        scheme: https
+        permanent: true

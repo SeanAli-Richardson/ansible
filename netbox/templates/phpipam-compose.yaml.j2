@@ -26,7 +26,9 @@ services:
       - traefik.http.routers.phpipam.rule=Host(`{{ phpipam_hostname }}`)
       - traefik.http.routers.phpipam.entrypoints=websecure
       - traefik.http.routers.phpipam.tls=true
-      - traefik.http.routers.phpipam.tls.certificatesresolver=le
+      # v3 label name is tls.certresolver (v2's tls.certificatesresolver
+      # is rejected and makes Traefik skip the whole container).
+      - traefik.http.routers.phpipam.tls.certresolver=le
       - traefik.http.services.phpipam.loadbalancer.server.port=80
 
   php:

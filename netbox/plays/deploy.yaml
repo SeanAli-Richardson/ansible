@@ -22,6 +22,15 @@
     netbox_hostname: ca-wpg-ipam.richardson.ca
     phpipam_hostname: ca-wpg-ipam-old.richardson.ca
     acme_email: sean.ali@richardson.ca
+    # ACME issuer and its dedicated storage file - flip the pair
+    # together. Each issuer must have its own file: Traefik reuses any
+    # stored cert that is not expired (regardless of caServer) and
+    # resets the stored account whenever caServer changes, so a shared
+    # file would end up holding another issuer's account and certs.
+    #   production: acme_ca_server empty (the LE default) + acme-prod.json
+    #   staging:    the acme-staging-v02 URL + acme-staging.json
+    acme_ca_server: ""
+    acme_storage: "/letsencrypt/acme-prod.json"
     shared_network: ipam_net
     phpipam_dir: /home/containers/docker/phpipam
     ca_anchor_dest: /etc/pki/trust/anchors/openbao-ca.crt
@@ -31,7 +40,7 @@
         set -euo pipefail
         docker version
         docker compose version
-        for t in openssl curl python3; do command -v "$t"; done
+        for t in openssl curl python3 timeout; do command -v "$t"; done
         getent hosts {{ openbao_host }} {{ netbox_hostname }} {{ phpipam_hostname }}
       register: preflight
       changed_when: false
@@ -149,14 +158,25 @@
       changed_when: true
 
     - name: Write the Traefik static configuration
+      # Install (static) config only; v3 rejects an "http:" block here.
+      # templates live in netbox/templates/ (project root), not next to the
+      # play, so the path is explicit relative to the playbook directory.
       ansible.builtin.template:
-        src: traefik.yml.j2
+        src: "{{ playbook_dir }}/../templates/traefik.yml.j2"
         dest: "{{ netbox_root }}/traefik.yml"
+        mode: "0644"
+
+    - name: Write the Traefik dynamic (routing) configuration
+      # The http: block (redirect-to-https) must be loaded by a provider;
+      # the file provider is enabled in traefik.yml.
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/traefik-dynamic.yml.j2"
+        dest: "{{ netbox_root }}/traefik-dynamic.yml"
         mode: "0644"
 
     - name: Write the Netbox/Traefik compose file
       ansible.builtin.template:
-        src: netbox-compose.yaml.j2
+        src: "{{ playbook_dir }}/../templates/netbox-compose.yaml.j2"
         dest: "{{ netbox_root }}/compose.yaml"
         mode: "0644"
 
@@ -180,13 +200,13 @@
 
     - name: Write the phpIPAM compose (drop published 80/443, add Traefik labels + shared network)
       ansible.builtin.template:
-        src: phpipam-compose.yaml.j2
+        src: "{{ playbook_dir }}/../templates/phpipam-compose.yaml.j2"
         dest: "{{ phpipam_dir }}/docker-compose.yaml"
         mode: "0644"
 
     - name: Write the phpIPAM nginx config (CI routing on :80, protocol pass-through)
       ansible.builtin.template:
-        src: phpipam-default.conf.j2
+        src: "{{ playbook_dir }}/../templates/phpipam-default.conf.j2"
         dest: "{{ phpipam_dir }}/nginx/default.conf"
         mode: "0644"
 
@@ -199,37 +219,90 @@
       changed_when: false
 
     - name: Ensure the shared Docker network exists
+      # Create succeeds (rc=0, network id on stdout) or fails with
+      # "already exists" (rc=1); anything else is an error.
       ansible.builtin.shell: docker network create {{ shared_network }}
       register: net_create
-      failed_when: "'already exists' not in net_create.stderr"
-      changed_when: "'already exists' not in net_create.stderr"
+      failed_when: net_create.rc != 0 and 'already exists' not in net_create.stderr
+      changed_when: net_create.rc == 0
+
+    # ACME storage moved from the default path (acme.json, shared by
+    # every issuer) to per-issuer files (acme_storage above), so a
+    # cert issued by one issuer can never be served by another. The
+    # legacy file at the default path still holds staging-era data
+    # and is no longer read by any resolver; remove it. Idempotent:
+    # a no-op once gone.
+    - name: Remove the legacy default-path ACME storage
+      ansible.builtin.file:
+        path: /var/lib/docker/volumes/netbox_traefik_acme/_data/acme.json
+        state: absent
 
     - name: Re-apply the phpIPAM stack (recreates nginx without published ports)
       # First, so host 80/443 are released before Traefik takes them.
       # phpIPAM is unreachable via the host during this play; the old
       # URL keeps working once Traefik is up.
+      # No module-level timeout in Ansible 2.9 (the shell module delegates
+      # to command, whose spec has no timeout parameter); compose up -d is
+      # bounded by docker itself.
       ansible.builtin.shell:
         cmd: |
           set -euo pipefail
           cd "{{ phpipam_dir }}"
           docker compose up -d
-        timeout: 300
 
     - name: Pull the Netbox/Traefik images
+      # Bounded with coreutils timeout(1) because Ansible 2.9 shell has no
+      # module timeout parameter; a re-run resumes the interrupted pull.
       ansible.builtin.shell:
         cmd: |
           set -euo pipefail
           cd "{{ netbox_root }}"
-          docker compose pull
-        timeout: 900
+          timeout 900 docker compose pull
 
     - name: Start Netbox and Traefik
+      # compose up -d fails fast when a service is running but not yet
+      # healthy (the worker has depends_on netbox: service_healthy), and
+      # the first boot / migrations can take several minutes. Retry so a
+      # slow health settle does not fail the play.
       ansible.builtin.shell:
         cmd: |
           set -euo pipefail
           cd "{{ netbox_root }}"
-          docker compose up -d
-        timeout: 300
+          for i in $(seq 1 24); do
+            if docker compose up -d; then
+              exit 0
+            fi
+            echo "compose up -d attempt ${i} failed (health still settling); retry in 30s" >&2
+            sleep 30
+          done
+          echo "docker compose up -d failed after 24 attempts" >&2
+          exit 1
+
+    - name: Restart Traefik if its static configuration changed since the container started
+      # Traefik reads traefik.yml (install configuration) only at
+      # startup; only the dynamic file hot-reloads. And compose up -d
+      # does not recreate a container when the content of a
+      # bind-mounted file changes. So when the file on disk is newer
+      # than the container's start time, the running process still
+      # has the old config and must be restarted. Stateless mtime
+      # comparison - no marker file, and it also catches configs
+      # written by a previous (or manual) run that were never applied.
+      ansible.builtin.shell: |
+        set -euo pipefail
+        # docker inspect -f uses Go-template braces, which collide with
+        # Jinja; parse the plain JSON instead.
+        started=$(docker inspect netbox-traefik-1 \
+          | python3 -c 'import json, sys; print(json.load(sys.stdin)[0]["State"]["StartedAt"])')
+        started_epoch=$(date -d "$started" +%s)
+        file_epoch=$(stat -c %Y "{{ netbox_root }}/traefik.yml")
+        if [ "$file_epoch" -gt "$started_epoch" ]; then
+          echo "static config newer than container start; restarting traefik"
+          docker restart netbox-traefik-1
+        else
+          echo "traefik is running with the current static config"
+        fi
+      register: traefik_static_apply
+      changed_when: "'restarting traefik' in traefik_static_apply.stdout"
 
     - name: Wait for Netbox over HTTPS (first hit triggers ACME DNS-01)
       # The first request makes Traefik request the Let Encrypt
@@ -238,8 +311,14 @@
       ansible.builtin.shell:
         cmd: |
           set -euo pipefail
+          # Trigger first: while the default self-signed cert is served,
+          # a plain curl aborts at TLS verification and never sends the
+          # HTTP request. One insecure request guarantees a request
+          # reaches the router so the ACME attempt can start.
+          curl -sk -o /dev/null --max-time 15 \
+            "https://{{ netbox_hostname }}/api/status/" || true
           CODE=""
-          for i in $(seq 1 30); do
+          for i in $(seq 1 40); do
             CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
               "https://{{ netbox_hostname }}/api/status/" || true)
             if [ "$CODE" = "200" ]; then
@@ -250,7 +329,6 @@
           done
           echo "netbox https smoke failed (last code: ${CODE:-none})" >&2
           exit 1
-        timeout: 700
       register: nb_smoke
       changed_when: false
 
@@ -258,8 +336,13 @@
       ansible.builtin.shell:
         cmd: |
           set -euo pipefail
+          # Same trigger as the netbox smoke: get an HTTP request past
+          # the default cert so the ACME attempt for this hostname can
+          # start, then wait for a trusted-cert response.
+          curl -sk -o /dev/null --max-time 15 \
+            "https://{{ phpipam_hostname }}/" || true
           CODE=""
-          for i in $(seq 1 12); do
+          for i in $(seq 1 24); do
             CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
               "https://{{ phpipam_hostname }}/" || true)
             case "$CODE" in
@@ -272,7 +355,6 @@
           done
           echo "phpipam https smoke failed (last code: ${CODE:-none})" >&2
           exit 1
-        timeout: 300
       register: pp_smoke
       changed_when: false
 
