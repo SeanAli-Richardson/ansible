@@ -41,9 +41,12 @@ server {
         fastcgi_param PATH_TRANSLATED $document_root$fastcgi_path_info;
         fastcgi_param QUERY_STRING    $query_string;
 
-        # TLS terminates at Traefik: pass the original protocol so
-        # CodeIgniter generates https:// URLs (CI4's isSecure()
-        # falls back to X-Forwarded-Proto when HTTPS is unset).
+        # TLS terminates at Traefik: pass the original protocol so the
+        # app can generate https:// URLs. phpIPAM (>= 1.6.0) honours
+        # X-Forwarded-Proto only when $trust_x_forwarded_headers=true
+        # in its config.php (set by the deploy play); without it the
+        # app assumes http and the browser blocks the resulting
+        # absolute http:// URLs as mixed content.
         fastcgi_param HTTP_X_FORWARDED_PROTO $http_x_forwarded_proto;
 
         # Optional tuning

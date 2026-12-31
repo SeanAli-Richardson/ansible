@@ -70,8 +70,9 @@ Endpoints after the deploy:
 7. **Netbox + Traefik** - `docker compose pull` in `/opt/netbox`, then
    `docker compose up -d`. Traefik takes over host 80/443; the first
    HTTPS hit to each hostname triggers the Let's Encrypt DNS-01
-   issuance, so the play polls `https://ca-wpg-ipam.../api/status/`
-   (30 x 20s) and the `-old` hostname (12 x 20s) until both respond.
+   issuance, so the play polls `https://ca-wpg-ipam.../login/`
+   (Netbox 4.7 answers 403 to anonymous `/api/status/`) and the
+    `-old` hostname until both respond.
 8. **Diagnostics** - prints `docker ps` and the Traefik log tail.
 
 Expected phpIPAM downtime: a few seconds while nginx is recreated, plus

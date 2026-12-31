@@ -218,6 +218,48 @@
         echo "phpipam compose valid"
       changed_when: false
 
+    - name: Make phpIPAM trust the X-Forwarded headers from the Traefik ingress
+      # phpIPAM (>= 1.6.0) only honours X-Forwarded-Proto when
+      # $trust_x_forwarded_headers is true in its config.php (the
+      # documented reverse-proxy setting). By default it ignores the
+      # forwarded headers, sees only the plain-HTTP hop from nginx,
+      # and generates http:// absolute URLs - which the browser then
+      # blocks as mixed content (broken CSS) and warns about on form
+      # submission. config.php holds the DB credentials, so at most
+      # one line is inserted/updated, never the whole file. Takes
+      # effect on the next request; no container restart needed.
+      ansible.builtin.shell: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import os, re, sys
+        p = '{{ phpipam_dir }}/app/config.php'
+        if not os.path.exists(p):
+            sys.exit('phpIPAM config.php not found at ' + p)
+        src = open(p).read()
+        changed = False
+        m = re.search(r'^[ \t]*\$trust_x_forwarded_headers[ \t]*=[ \t]*(\w+)[ \t]*;?', src, re.M)
+        if m:
+            if m.group(1).lower() in ('true', '1'):
+                print('$trust_x_forwarded_headers already true')
+            else:
+                src = src[:m.start()] + '$trust_x_forwarded_headers = true;' + src[m.end():]
+                changed = True
+                print('updated existing line from "%s" to true' % m.group(0).strip())
+        else:
+            line = '\n# Reverse proxy: TLS terminates at the Traefik ingress;\n# honour the forwarded headers (see phpIPAM docs: Reverse-Proxy).\n$trust_x_forwarded_headers = true;\n'
+            tm = re.search(r'\?>[ \t]*\r?\n[ \t]*$', src)
+            if tm:
+                src = src[:tm.start()] + line + src[tm.start():]
+            else:
+                src = src.rstrip('\n') + '\n' + line
+            changed = True
+            print('added $trust_x_forwarded_headers = true')
+        if changed:
+            open(p, 'w').write(src)
+        PY
+      register: phpipam_trust
+      changed_when: "'already true' not in phpipam_trust.stdout"
+
     - name: Ensure the shared Docker network exists
       # Create succeeds (rc=0, network id on stdout) or fails with
       # "already exists" (rc=1); anything else is an error.
@@ -308,6 +350,10 @@
       # The first request makes Traefik request the Let Encrypt
       # certificate (DNS-01 via the Cloudflare API), which can take
       # well over a minute, so retry.
+      # The probe hits /login/ (public, 200 unauthenticated): Netbox
+      # 4.7 defaults LOGIN_REQUIRED to True, so /api/status/ answers
+      # 403 to anonymous - a probe expecting 200 there would fail
+      # even on a healthy install.
       ansible.builtin.shell:
         cmd: |
           set -euo pipefail
@@ -316,15 +362,17 @@
           # HTTP request. One insecure request guarantees a request
           # reaches the router so the ACME attempt can start.
           curl -sk -o /dev/null --max-time 15 \
-            "https://{{ netbox_hostname }}/api/status/" || true
+            "https://{{ netbox_hostname }}/login/" || true
           CODE=""
           for i in $(seq 1 40); do
             CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
-              "https://{{ netbox_hostname }}/api/status/" || true)
-            if [ "$CODE" = "200" ]; then
-              echo "netbox https ok (attempt ${i})"
-              exit 0
-            fi
+              "https://{{ netbox_hostname }}/login/" || true)
+            case "$CODE" in
+              200|301|302)
+                echo "netbox https ok (code ${CODE}, attempt ${i})"
+                exit 0
+                ;;
+            esac
             sleep 5
           done
           echo "netbox https smoke failed (last code: ${CODE:-none})" >&2
